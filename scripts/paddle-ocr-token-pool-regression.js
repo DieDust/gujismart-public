@@ -31,7 +31,7 @@ assert.ok(pool.includes('preferNextActiveToken'), 'marking a token exhausted mus
 assert.ok(pool.includes('这不是当日额度用完'), 'user-facing rate-limit errors must explain they are not daily quota exhaustion')
 
 assert.ok(ocr.includes('const ASYNC_PDF_MAX_PAGES_PER_JOB = 100'), 'hosted Paddle PDF jobs must respect the official 100-page limit')
-assert.ok(ocr.includes('markPaddleOcrTokenFailure(lease, error)'), 'single-page OCR must mark and switch failed tokens')
+assert.ok(ocr.includes('markPaddleOcrTokenFailure(submission.lease, error)') && ocr.includes('excludedTokenIds.add(submission.lease.id)'), 'single-page OCR must mark and switch failed tokens')
 assert.ok(ocr.includes('markPaddleOcrTokenFailure(submission.lease, error)'), 'async PDF polling failures must switch tokens')
 assert.ok(ocr.includes('excludedTokenIds.add(submission.lease.id)'), 'a failed PDF chunk must not retry the same exhausted token')
 assert.ok(ocr.includes('只重试第 ${chunkStartPage}-${chunkEndPage} 页'), 'the user-facing progress message must explain failed-chunk-only retry')

@@ -20,7 +20,7 @@ import {
 import { queryAll, queryOne, run, saveDatabase } from '../database'
 import { answerEvidenceStream, askDocumentWithEvidence, askWithEvidence, buildEvidenceForQuestion } from '../evidence-qa'
 import { getActiveTranslationGlossary } from '../glossary-service'
-import { previewLibraryAiScope } from '../semantic-search'
+import { getLibraryAiScopeDocumentsPage, previewLibraryAiScope } from '../semantic-search'
 import { getErrorMessage } from '../../shared/errors'
 import { buildAiResponseEnvelope } from '../../shared/ai-response-envelope'
 import {
@@ -57,6 +57,7 @@ import type {
   EvidenceQaSource,
   LibraryAiScope,
   LibraryAiScopePreview,
+  LibraryAiScopeDocumentPage,
   MetadataCandidate,
   SummaryScope,
 } from '../../shared/types'
@@ -650,6 +651,10 @@ export function registerAiIpc(): void {
 
   ipcMain.handle('ai:previewScope', async (_event, scope: LibraryAiScope): Promise<LibraryAiScopePreview> => {
     return inCapturedLibraryProject(() => previewLibraryAiScope(scope))
+  })
+
+  ipcMain.handle('ai:scopeDocumentsPage', async (_event, scope: LibraryAiScope, offset: number, limit: number): Promise<LibraryAiScopeDocumentPage> => {
+    return inCapturedLibraryProject(() => getLibraryAiScopeDocumentsPage(scope, offset, limit))
   })
 
   ipcMain.handle('ai:askDocument', async (_event, docId: string, question: string, options?: AiQuestionOptions): Promise<AiQuestionResponse> => {

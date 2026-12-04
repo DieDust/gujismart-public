@@ -30,14 +30,16 @@ if ((aiPanel.match(/展开完整列表/g) || []).length !== 1) {
   throw new Error('AI scope popover should render exactly one expand entry')
 }
 assertIncludes(aiPanel, 'ai-scope-modal-list', 'AI scope expanded document list should render in a dedicated modal')
-assertIncludes(aiPanel, 'setScopeListDocuments(await loadScopeListDocuments())', 'AI scope expanded list should load full documents for the current scope')
+assertIncludes(aiPanel, 'window.api.getAiScopeDocumentsPage(scope, start, AI_SCOPE_LIST_PAGE_SIZE)', 'AI scope expanded list should page through the same backend scope as the preview')
+assertIncludes(aiPanel, 'scopeListResult?.scope === scope && scopeListResult.page === scopeListPage', 'a late response must not replace the displayed scope or page')
 assertIncludes(aiPanel, 'onWheel={(event) => event.stopPropagation()}', 'AI scope popover should keep wheel scrolling inside the document list')
 assertIncludes(aiPanel, 'ai-panel-tabs-sticky', 'AI panel tabs should stay visible while scrolling answers')
 assertIncludes(appCss, '.ai-panel-tabs-sticky', 'AI panel should style tabs as sticky')
 assertIncludes(appCss, '.ai-scope-modal-list', 'AI scope modal list should have its own scroll container')
 assertIncludes(appCss, 'overscroll-behavior: contain', 'AI scope popover list should not leak wheel events to the panel')
 assertIncludes(appCss, 'max-height: min(360px, calc(100vh - 260px))', 'AI scope popover list should have an explicit scroll height')
-assertIncludes(semanticSearch, 'LIMIT 500', 'AI scope preview should expose enough documents for a useful expanded list')
+assertIncludes(semanticSearch, 'getScopeDocumentTitles(docIds.slice(start, start + pageSize))', 'scope pages should load only their own titles')
+assertIncludes(semanticSearch, 'ocrReadyCount = resolveSearchableDocumentIds(docIds).length', 'the scope summary must count searchable externalized OCR as available text')
 
 const labels = [...aiPanel.matchAll(/label: '([^']+)'/g)]
   .map((match) => match[1])

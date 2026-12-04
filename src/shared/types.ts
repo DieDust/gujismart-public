@@ -1,4 +1,5 @@
 import type { AiResponseEnvelope } from './ai-response-envelope'
+import type { AppUpdateEndpoint } from './app-update-routes'
 import type { BackupIntegrityReport } from './backup-integrity'
 import type { ConfigValidationReport } from './config-validation'
 import type { DocumentPipelineDiagnostics } from './document-pipeline-diagnostics'
@@ -32,6 +33,7 @@ export interface AppUpdateAsset {
   url: string
   size?: number
   contentType?: string
+  sha256?: string
 }
 
 export interface AppUpdateInfo {
@@ -43,6 +45,7 @@ export interface AppUpdateInfo {
   publishedAt?: string
   body?: string
   assets: AppUpdateAsset[]
+  source?: AppUpdateEndpoint
   checkedAt: string
   error?: string
 }
@@ -3285,6 +3288,11 @@ export interface LibraryAiScopePreview {
     id: string
     title: string
   }>
+}
+
+export interface LibraryAiScopeDocumentPage {
+  documents: LibraryAiScopePreview['documents']
+  total: number
 }
 
 export interface ScopedLibraryAiResponse {

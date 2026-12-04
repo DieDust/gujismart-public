@@ -3837,17 +3837,15 @@ export default function DocumentView({
     const loadCurrentImage = async () => {
       if (!currentPage) {
         setImageDataUrl('')
+        setNextImageDataUrl('')
         setPageImageLoading(false)
         return
       }
 
       const cached = getCachedPageImage(currentPage)
-      if (cached) {
-        setImageDataUrl(cached)
-        setPageImageLoading(false)
-      } else {
-        setPageImageLoading(true)
-      }
+      const spreadPage = shouldUseImageReaderMode ? nextSpreadPage : undefined
+      if (cached) setImageDataUrl(cached)
+      setPageImageLoading(!cached || Boolean(spreadPage && !getCachedPageImage(spreadPage)))
 
       try {
         let dataUrl = await loadPageImage(currentPage)
@@ -3858,12 +3856,10 @@ export default function DocumentView({
             dataUrl = await loadPageImage(currentPage)
           }
         }
-        const nextDataUrl = shouldUseImageReaderMode && nextSpreadPage
-          ? await loadPageImage(nextSpreadPage)
-          : ''
         if (canceled) return
         setImageDataUrl(dataUrl)
-        setNextImageDataUrl(nextDataUrl)
+        const nextDataUrl = spreadPage ? await loadPageImage(spreadPage) : ''
+        if (!canceled) setNextImageDataUrl(nextDataUrl)
       } catch (error) {
         console.error('[DocumentView] failed to load image', error)
         if (!canceled) setImageDataUrl('')
@@ -6150,8 +6146,10 @@ export default function DocumentView({
             >
               {item.src ? (
                 <img src={item.src} alt={imageLabel || `第 ${item.page.page_num} 页`} style={{ maxWidth: '100%', maxHeight: readerSpreadPageHeight, objectFit: 'contain', display: 'block' }} />
-              ) : (
+              ) : pageImageLoading ? (
                 <Spin />
+              ) : (
+                <span style={{ color: 'rgba(255,245,220,0.88)' }}>页图暂不可用</span>
               )}
               {imageLabel ? (
                 <span

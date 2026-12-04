@@ -2,7 +2,7 @@
 // 在渲染进程中使用 pdfjs-dist 将 PDF 转为图片
 
 import * as pdfjsLib from 'pdfjs-dist'
-import type { DocumentInitParameters, PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api'
+import type { DocumentInitParameters, PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist/types/src/display/api'
 import { applyCjkTextRenderFallback } from '../../../shared/pdf-text-render-fallback'
 
 // 设置 worker 的路径
@@ -46,6 +46,7 @@ export interface PdfConvertOptions {
 interface CachedPdfDocument {
   promise: Promise<PDFDocumentProxy>
   lastUsed: number
+  pendingPageImages: Map<string, Promise<PdfPageImage>>
 }
 
 type PdfLoadSource = Pick<DocumentInitParameters, 'data' | 'url'>
@@ -105,7 +106,12 @@ function isLocalResourceResponseError(error: unknown): boolean {
 
 async function loadPdfDocumentFromSource(source: PdfLoadSource, timeoutMessage: string): Promise<PDFDocumentProxy> {
   const loadingTask = pdfjsLib.getDocument(buildPdfLoadParams(source))
-  return withTimeout(loadingTask.promise, 30000, timeoutMessage)
+  try {
+    return await withTimeout(loadingTask.promise, 30000, timeoutMessage)
+  } catch (error) {
+    void loadingTask.destroy().catch(() => undefined)
+    throw error
+  }
 }
 
 async function loadPdfDocumentFromFile(filePath: unknown, timeoutMessage: string): Promise<PDFDocumentProxy> {
@@ -119,17 +125,17 @@ async function loadPdfDocumentFromFile(filePath: unknown, timeoutMessage: string
   }
 }
 
-async function getCachedPdfDocument(filePath: unknown): Promise<PDFDocumentProxy> {
+function getCachedPdfDocument(filePath: unknown): CachedPdfDocument {
   const cacheKey = normalizePdfCacheKey(filePath)
   const cached = pdfDocumentCache.get(cacheKey)
   if (cached) {
     cached.lastUsed = Date.now()
-    return cached.promise
+    return cached
   }
 
   const promise = loadPdfDocumentFromFile(cacheKey, 'PDF 页面加载超时，请确认文件未损坏后重试。')
-
-  pdfDocumentCache.set(cacheKey, { promise, lastUsed: Date.now() })
+  const entry: CachedPdfDocument = { promise, lastUsed: Date.now(), pendingPageImages: new Map() }
+  pdfDocumentCache.set(cacheKey, entry)
   void promise.catch(() => {
     const current = pdfDocumentCache.get(cacheKey)
     if (current?.promise === promise) pdfDocumentCache.delete(cacheKey)
@@ -146,7 +152,7 @@ async function getCachedPdfDocument(filePath: unknown): Promise<PDFDocumentProxy
     }
   }
 
-  return promise
+  return entry
 }
 
 export function releaseCachedPdfDocument(filePath: unknown): void {
@@ -203,29 +209,51 @@ export async function getPdfFileInfo(filePath: unknown): Promise<PdfInfo> {
 }
 
 export async function renderPdfFilePageToImage(filePath: unknown, pageNum: number, scale = 2.0): Promise<PdfPageImage> {
-  const pdf = await getCachedPdfDocument(filePath)
-  const safePageNum = Math.max(1, Math.min(pdf.numPages, Math.round(pageNum)))
-  const page = await pdf.getPage(safePageNum)
-  const viewport = page.getViewport({ scale })
+  const entry = getCachedPdfDocument(filePath)
+  const key = `${pageNum}:${scale}`
+  const pending = entry.pendingPageImages.get(key)
+  if (pending) return pending
+
+  const rendering = (async () => {
+    const pdf = await entry.promise
+    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > pdf.numPages) {
+      throw new Error(`PDF 原件共 ${pdf.numPages} 页，无法生成第 ${pageNum} 页的预览。`)
+    }
+    const page = await pdf.getPage(pageNum)
+    const dataUrl = await renderPdfPageImage(page, scale)
+    return { pageNum, pageCount: pdf.numPages, dataUrl }
+  })()
+  entry.pendingPageImages.set(key, rendering)
+  try {
+    return await rendering
+  } finally {
+    entry.pendingPageImages.delete(key)
+  }
+}
+
+async function renderPdfPageImage(page: PDFPageProxy, scale: number): Promise<string> {
   const canvas = document.createElement('canvas')
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('无法创建 Canvas 2D Context')
-
-  canvas.height = viewport.height
-  canvas.width = viewport.width
-  await withTimeout(page.render({ canvasContext: ctx, viewport }).promise, 30000, 'PDF 首页预览生成超时，稍后可再次重试。')
-  await applyCjkTextRenderFallback(page, viewport, ctx, canvas.width, canvas.height).catch((error) => {
-    console.warn('PDF CJK text render fallback failed', error)
-  })
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.8)
-  canvas.width = 1
-  canvas.height = 1
-  page.cleanup()
-
-  return {
-    pageNum: safePageNum,
-    pageCount: pdf.numPages,
-    dataUrl
+  try {
+    const viewport = page.getViewport({ scale })
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('无法创建 Canvas 2D Context')
+    canvas.height = viewport.height
+    canvas.width = viewport.width
+    const renderTask = page.render({ canvasContext: ctx, viewport })
+    try {
+      await withTimeout(renderTask.promise, 30000, 'PDF 页面渲染超时，稍后可再次重试。')
+    } catch (error) {
+      renderTask.cancel()
+      throw error
+    }
+    await applyCjkTextRenderFallback(page, viewport, ctx, canvas.width, canvas.height).catch((error) => {
+      console.warn('PDF CJK text render fallback failed', error)
+    })
+    return canvas.toDataURL('image/jpeg', 0.8)
+  } finally {
+    canvas.width = 1
+    canvas.height = 1
+    page.cleanup()
   }
 }
 
@@ -254,37 +282,15 @@ async function convertPdfDocumentToImages(pdf: PDFDocumentProxy, scaleOrOptions:
     console.warn('获取 PDF 元数据失败', e)
   }
 
-  for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
-    const page = await pdf.getPage(pageNum)
-    const viewport = page.getViewport({ scale })
-
-    // 创建离屏 canvas
-    const canvas = document.createElement('canvas')
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('无法创建 Canvas 2D Context')
-
-    canvas.height = viewport.height
-    canvas.width = viewport.width
-
-    const renderContext = {
-      canvasContext: ctx,
-      viewport: viewport
+  try {
+    for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
+      const page = await pdf.getPage(pageNum)
+      const dataUrl = await renderPdfPageImage(page, scale)
+      if (options.collectImages !== false) images.push(dataUrl)
+      await options.onPage?.({ pageNum, pageCount, dataUrl })
     }
-
-    await withTimeout(page.render(renderContext).promise, 30000, 'PDF 页面渲染超时，请确认文件未损坏后重试。')
-    await applyCjkTextRenderFallback(page, viewport, ctx, canvas.width, canvas.height).catch((error) => {
-      console.warn('PDF CJK text render fallback failed', error)
-    })
-    
-    // 转换为 JPEG Base64
-    const base64 = canvas.toDataURL('image/jpeg', 0.8)
-    if (options.collectImages !== false) {
-      images.push(base64)
-    }
-    await options.onPage?.({ pageNum, pageCount, dataUrl: base64 })
-    canvas.width = 1
-    canvas.height = 1
-    page.cleanup()
+  } finally {
+    await pdf.destroy().catch(() => undefined)
   }
 
   return {

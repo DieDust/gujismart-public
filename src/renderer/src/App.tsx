@@ -1,6 +1,6 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react'
 import { lazy, Suspense, useLayoutEffect } from 'react'
-import { Alert, Button, Dropdown, Input, Layout, Menu, Modal, Popover, Progress, Spin, Tooltip, message } from 'antd'
+import { Alert, Button, Dropdown, Input, Layout, Menu, Modal, Popover, Progress, Space, Spin, Tooltip, message, notification } from 'antd'
 import {
   BookOutlined,
   ApartmentOutlined,
@@ -23,6 +23,7 @@ import {
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
 import type { SettingsViewHandle } from './views/SettingsView'
+import AppUpdateDownloads from './components/AppUpdateDownloads'
 import WelcomeView from './views/WelcomeView'
 import { useFolderStore } from './stores/useFolderStore'
 import { useDocumentStore } from './stores/useDocumentStore'
@@ -956,14 +957,14 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
         const storageKey = getUpdateNoticeStorageKey(info)
         if (window.localStorage.getItem(storageKey) === 'true') return
         window.localStorage.setItem(storageKey, 'true')
-        Modal.confirm({
-          title: `发现新版本 ${info.latestVersion}`,
-          content: `当前版本 ${info.currentVersion}，可以前往 GitHub Release 下载新版安装包或便携版。`,
-          okText: '查看下载',
-          cancelText: '稍后',
-          onOk: () => {
-            window.open(info.releaseUrl, '_blank', 'noopener,noreferrer')
-          },
+        notification.info({
+          message: `发现新版本 ${info.latestVersion}`,
+          description: <Space direction="vertical" size={12}>
+            <div>当前版本 {info.currentVersion}</div>
+            <AppUpdateDownloads info={info} />
+          </Space>,
+          placement: 'bottomRight',
+          duration: 12,
         })
       })
       .catch(() => {})

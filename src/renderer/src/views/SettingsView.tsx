@@ -22,7 +22,10 @@ import {
 } from '@ant-design/icons'
 import { DEFAULT_SHORTCUTS, SHORTCUT_SETTING_KEYS, SHORTCUTS_CHANGED_EVENT, normalizeShortcutInput, shortcutFromKeyboardEvent, type ShortcutAction } from '../utils/shortcuts'
 import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
+import AppUpdateDownloads from '../components/AppUpdateDownloads'
+import { APP_UPDATE_ENDPOINTS, getAppUpdateEndpointLabel, normalizeAppUpdateRoute, type AppUpdateRoute } from '@shared/app-update-routes'
 import { getErrorMessage } from '@shared/errors'
+import { BUILT_IN_PADDLE_OCR_MODELS, DEFAULT_PADDLE_OCR_MODEL, resolvePaddleOcrModel } from '@shared/paddle-ocr-models'
 import { PRODUCT_FULL_NAME, PRODUCT_NAME, PRODUCT_SUBTITLE, type AppUpdateInfo, type BackupStatus, type BackgroundTaskProgressEvent, type DatabaseLockActivity, type DatabaseLockDiagnostics, type DatabaseLockDiagnosticsStatus, type DatabaseStorageDiagnostics, type EmbeddingIndexStats, type LlmProviderProfile, type LocalPaddleOcrDownloadProgress, type LocalPaddleOcrStatus, type McpSetupInfo, type OcrEngine, type PaddleOcrTokenPoolState, type PdfRepositoryStatus, type ResearchProject, type TranslationGlossaryScope, type TranslationGlossaryTerm } from '@shared/types'
 
 const { Title, Text } = Typography
@@ -594,7 +597,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [localPaddleStatus, setLocalPaddleStatus] = useState<LocalPaddleOcrStatus | null>(null)
   const [localPaddleBusy, setLocalPaddleBusy] = useState(false)
   const [localPaddleDownloadProgress, setLocalPaddleDownloadProgress] = useState<LocalPaddleOcrDownloadProgress | null>(null)
-  const [paddleOcrModelOptions, setPaddleOcrModelOptions] = useState<string[]>([])
+  const [paddleOcrModelOptions, setPaddleOcrModelOptions] = useState<string[]>([...BUILT_IN_PADDLE_OCR_MODELS])
   const [paddleOcrModelsLoading, setPaddleOcrModelsLoading] = useState(false)
   const [paddleOcrTokenPool, setPaddleOcrTokenPool] = useState<PaddleOcrTokenPoolState>({ entries: [], activeTokenId: null, configuredCount: 0, enabledCount: 0 })
   const [paddleOcrTokenBusy, setPaddleOcrTokenBusy] = useState(false)
@@ -622,6 +625,8 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [appVersion, setAppVersion] = useState('')
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [updateRoute, setUpdateRoute] = useState<AppUpdateRoute>('auto')
+  const [savingUpdateRoute, setSavingUpdateRoute] = useState(false)
   const [researchProjects, setResearchProjects] = useState<ResearchProject[]>([])
   const [glossaryScope, setGlossaryScope] = useState<TranslationGlossaryScope>('global')
   const [glossaryProjectId, setGlossaryProjectId] = useState('')
@@ -706,6 +711,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     const loadSettings = async () => {
       try {
         const settings = await window.api.getAllSettings()
+        setUpdateRoute(normalizeAppUpdateRoute(settings.app_update_route))
         setCredentialHints({
           llm_api_key: settings.llm_api_key_configured === 'true'
             ? `已安全保存（末四位 ${settings.llm_api_key_last4 || '****'}）`
@@ -737,7 +743,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
         }
         form.setFieldsValue({
           paddleocr_api_key: '',
-          ocr_async_model: settings.ocr_async_model || 'PaddleOCR-VL-1.6',
+          ocr_async_model: settings.ocr_async_model || DEFAULT_PADDLE_OCR_MODEL,
           ocr_async_pdf_chunk_concurrency: settings.ocr_async_pdf_chunk_concurrency || '2',
           ocr_heavy_pdf_document_concurrency: settings.ocr_heavy_pdf_document_concurrency || '2',
           ocr_upload_timeout_seconds: settings.ocr_upload_timeout_seconds || '3600',
@@ -908,6 +914,20 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       setCheckingUpdate(false)
     }
   }, [])
+
+  const handleSetUpdateRoute = async (route: AppUpdateRoute) => {
+    setSavingUpdateRoute(true)
+    try {
+      const result = await window.api.setSetting('app_update_route', route)
+      if (!result.success) throw new Error('保存更新线路失败')
+      setUpdateRoute(route)
+      setUpdateInfo(null)
+    } catch (error: unknown) {
+      message.error(getErrorMessage(error, '保存更新线路失败'))
+    } finally {
+      setSavingUpdateRoute(false)
+    }
+  }
 
   const handleMcpEnabledChange = useCallback(async (enabled: boolean) => {
     setMcpBusy(true)
@@ -1375,6 +1395,10 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     setSaving(true)
     try {
       const values = form.getFieldsValue()
+      if (typeof values.ocr_async_model === 'string') {
+        values.ocr_async_model = resolvePaddleOcrModel(values.ocr_async_model)
+        form.setFieldValue('ocr_async_model', values.ocr_async_model)
+      }
       for (const [key, value] of Object.entries(values)) {
         if (key === 'llm_api_key' || key === 'paddleocr_api_key' || key === 'vision_ocr_api_key') continue
         if (value !== undefined && value !== null) {
@@ -1655,12 +1679,11 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const fetchPaddleOcrModelOptions = async () => {
     setPaddleOcrModelsLoading(true)
     try {
-      const apiKey = String(form.getFieldValue('paddleocr_api_key') || '').trim()
-      const models = await window.api.listPaddleOcrModels(apiKey)
+      const models = await window.api.listPaddleOcrModels()
       setPaddleOcrModelOptions(models)
       message.success(`已从官方加载 ${models.length} 个飞桨 OCR 文档解析模型`)
     } catch (error: unknown) {
-      message.warning(getErrorMessage(error, '拉取飞桨 OCR 官方模型列表失败，可继续手动输入模型 ID'))
+      message.warning(getErrorMessage(error, '拉取飞桨 OCR 模型列表失败，可使用内置模型'))
     } finally {
       setPaddleOcrModelsLoading(false)
     }
@@ -2590,7 +2613,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
         }}
       />
       <div className="settings-form-grid">
-        <Form.Item label="PDF 异步 OCR 模型" name="ocr_async_model" extra="默认使用 PaddleOCR-VL-1.6；可拉取官方模型，也可手动输入模型 ID。">
+        <Form.Item label="飞桨 OCR 模型" name="ocr_async_model" extra={`用于 PDF、单页和选区识别，默认 ${DEFAULT_PADDLE_OCR_MODEL}。`}>
           <AutoComplete options={paddleOcrModelOptions.map((model) => ({ value: model, label: model }))}>
             <Input suffix={<Button type="text" size="small" loading={paddleOcrModelsLoading} onClick={() => void fetchPaddleOcrModelOptions()}>拉取</Button>} />
           </AutoComplete>
@@ -3623,7 +3646,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             <Form.Item label="API Token" name="paddleocr_api_key" extra={credentialHints.paddleocr_api_key || '例如：abc123def456...'}>
               <Input.Password prefix={<KeyOutlined />} placeholder={credentialHints.paddleocr_api_key ? '留空将保留已保存 Token' : '请输入 PaddleOCR API Token'} />
             </Form.Item>
-            <Form.Item label="PDF 异步 OCR 模型" name="ocr_async_model" extra="默认使用 PaddleOCR-VL-1.6；点击拉取会从官方文档解析当前可用模型，也可手动输入官方模型 ID。">
+            <Form.Item label="飞桨 OCR 模型" name="ocr_async_model" extra={`用于 PDF、单页和选区识别，默认 ${DEFAULT_PADDLE_OCR_MODEL}。`}>
               <AutoComplete
                 options={paddleOcrModelOptions.map((model) => ({ value: model, label: model }))}
               >
@@ -4801,21 +4824,27 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
                   description={
                     updateInfo.error
                       ? updateInfo.error
-                      : updateInfo.hasUpdate
-                        ? `当前版本 ${updateInfo.currentVersion}，最新版本 ${updateInfo.latestVersion}。可以前往 GitHub Release 下载新版安装包或便携版。`
-                        : `当前版本 ${updateInfo.currentVersion}，GitHub Release 最新版本 ${updateInfo.latestVersion}。`
+                      : <Space direction="vertical" size={8}>
+                        <span>当前版本 {updateInfo.currentVersion}，最新版本 {updateInfo.latestVersion}。{updateInfo.source ? `检查线路为 ${getAppUpdateEndpointLabel(updateInfo.source)}。` : ''}</span>
+                        {updateInfo.hasUpdate && <AppUpdateDownloads info={updateInfo} />}
+                      </Space>
                   }
-                  action={updateInfo.hasUpdate ? (
-                    <Button size="small" icon={<DownloadOutlined />} href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">
-                      查看下载
-                    </Button>
-                  ) : undefined}
                 />
               ) : null}
               <Space wrap>
+                <Select<AppUpdateRoute>
+                  aria-label="更新线路"
+                  value={updateRoute}
+                  style={{ minWidth: 172 }}
+                  disabled={checkingUpdate || savingUpdateRoute}
+                  loading={savingUpdateRoute}
+                  options={[{ value: 'auto', label: '自动选择更新线路' }, ...APP_UPDATE_ENDPOINTS.map((endpoint) => ({ value: endpoint, label: getAppUpdateEndpointLabel(endpoint) }))]}
+                  onChange={(route) => void handleSetUpdateRoute(route)}
+                />
                 <Button
                   icon={<ReloadOutlined />}
                   loading={checkingUpdate}
+                  disabled={savingUpdateRoute}
                   onClick={() => void handleCheckForUpdates()}
                 >
                   检查更新

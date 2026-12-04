@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { AppUpdateEndpoint } from '../shared/app-update-routes'
 import type {
   CorpusEntityPage,
   CorpusEntityQuery,
@@ -138,6 +139,7 @@ import type {
   LibraryImportQueueState,
   LibraryAiScope,
   LibraryAiScopePreview,
+  LibraryAiScopeDocumentPage,
   LibraryAiSearchResponse,
   LibraryFolderCounts,
   LibrarySmartViewCounts,
@@ -572,6 +574,8 @@ const api = {
     ipcRenderer.invoke('ai:getResults', docId),
   previewAiScope: (scope: LibraryAiScope): Promise<LibraryAiScopePreview> =>
     ipcRenderer.invoke('ai:previewScope', scope),
+  getAiScopeDocumentsPage: (scope: LibraryAiScope, offset: number, limit: number): Promise<LibraryAiScopeDocumentPage> =>
+    ipcRenderer.invoke('ai:scopeDocumentsPage', scope, offset, limit),
   runScopedLibraryAi: (question: string, scope: LibraryAiScope, options?: AiQuestionOptions): Promise<AiQuestionResponse> =>
     ipcRenderer.invoke('ai:libraryAsk', question, scope, options),
   runScopedLibraryAiStream: (question: string, scope: LibraryAiScope, options?: AiQuestionOptions): Promise<AiStreamStartResult> => {
@@ -898,11 +902,7 @@ const api = {
       return ipcRenderer.invoke('settings:listModels', payload)
     })
   },
-  listPaddleOcrModels: (apiKey?: string): Promise<string[]> => {
-    return prepareCredentialDraft('paddleocr_api_key', String(apiKey || '')).then((draft) =>
-      ipcRenderer.invoke('settings:listPaddleOcrModels', draft?.draftRef),
-    )
-  },
+  listPaddleOcrModels: (): Promise<string[]> => ipcRenderer.invoke('settings:listPaddleOcrModels'),
   getMcpSetupInfo: (): Promise<McpSetupInfo> =>
     ipcRenderer.invoke('settings:mcp:getSetup'),
   setMcpAgentEnabled: (enabled: boolean): Promise<McpSetupInfo> =>
@@ -1101,6 +1101,8 @@ const api = {
     ipcRenderer.invoke('app:getVersion'),
   checkForUpdates: (): Promise<AppUpdateInfo> =>
     ipcRenderer.invoke('app:checkForUpdates'),
+  openUpdateDownload: (assetUrl: string, route?: AppUpdateEndpoint): Promise<void> =>
+    ipcRenderer.invoke('app:openUpdateDownload', assetUrl, route),
   getPath: (name: AppPathName): Promise<string> =>
     ipcRenderer.invoke('app:getPath', name),
   quitApp: (): Promise<boolean> =>

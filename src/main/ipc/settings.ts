@@ -1,8 +1,9 @@
 ﻿import { ipcMain, dialog, app } from 'electron'
 import { basename, extname, join } from 'path'
-import { net } from 'electron'
+import { net, shell } from 'electron'
 import { queryAll, queryOne, run, saveDatabase } from '../database'
 import { exportDocument } from '../export'
+import { checkForAppUpdate, getAppUpdateDownloadUrl } from '../app-update'
 import {
   assertDocumentIdsInLibraryProject,
   assertDocumentInLibraryProject,
@@ -13,7 +14,6 @@ import { checkLuaTeX, checkLuatexCn, generateTeX, compileTeX } from '../typeset'
 import { readFileSync, existsSync } from 'fs'
 import { open } from 'fs/promises'
 import type {
-  AppUpdateAsset,
   AppUpdateInfo,
   AppPathName,
   BackupImportResult,
@@ -89,7 +89,7 @@ import {
 import {
   consumeCredentialDraft,
   getCredentialPublicState,
-  getPublicSettingsMap as getRendererSettingsSnapshot,
+  getPublicSettingsMap,
   prepareCredentialDraft,
   readProtectedSetting,
   readPublicSetting,
@@ -99,17 +99,15 @@ import {
   writePublicSetting,
 } from '../settings-security'
 import { validateSettingValue } from '../../shared/setting-definitions'
+import { normalizeAppUpdateRoute } from '../../shared/app-update-routes'
+import { BUILT_IN_PADDLE_OCR_MODELS, getSupportedPaddleOcrModel, resolvePaddleOcrModel } from '../../shared/paddle-ocr-models'
 import {
-  acquirePaddleOcrToken,
   addPaddleOcrToken,
   getPaddleOcrTokenPoolState,
   removePaddleOcrToken,
   setPaddleOcrTokenEnabled,
 } from '../paddle-ocr-token-pool'
 
-const PROJECT_GITHUB_REPO = 'DieDust/gujismart-public'
-const PROJECT_RELEASES_URL = `https://github.com/${PROJECT_GITHUB_REPO}/releases`
-const PROJECT_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${PROJECT_GITHUB_REPO}/releases/latest`
 const REMOTE_IMAGE_MAX_BYTES = 15 * 1024 * 1024
 const registeredCredentialDraftOwners = new Set<number>()
 
@@ -177,50 +175,6 @@ function parseMetadata(value: unknown): Record<string, unknown> {
   }
 }
 
-function getStringField(record: Record<string, unknown>, key: string): string {
-  const value = record[key]
-  return typeof value === 'string' ? value : ''
-}
-
-function getNumberField(record: Record<string, unknown>, key: string): number | undefined {
-  const value = record[key]
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function parseVersionParts(value: string): [number, number, number] | null {
-  const match = String(value || '').trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/i)
-  if (!match) return null
-  return [
-    Number.parseInt(match[1] || '0', 10),
-    Number.parseInt(match[2] || '0', 10),
-    Number.parseInt(match[3] || '0', 10),
-  ]
-}
-
-function compareAppVersions(left: string, right: string): number {
-  const leftParts = parseVersionParts(left)
-  const rightParts = parseVersionParts(right)
-  if (!leftParts || !rightParts) return String(left || '').localeCompare(String(right || ''), undefined, { numeric: true })
-  for (let index = 0; index < 3; index += 1) {
-    const diff = leftParts[index] - rightParts[index]
-    if (diff !== 0) return diff
-  }
-  return 0
-}
-
-function parseReleaseAssets(value: unknown): AppUpdateAsset[] {
-  if (!Array.isArray(value)) return []
-  return value
-    .filter(isRecord)
-    .map((asset) => ({
-      name: getStringField(asset, 'name'),
-      url: getStringField(asset, 'browser_download_url'),
-      size: getNumberField(asset, 'size'),
-      contentType: getStringField(asset, 'content_type') || undefined,
-    }))
-    .filter((asset) => asset.name && asset.url && /\.exe$/i.test(asset.name))
-}
-
 function getPackagedBuildCreatedAt(): number | null {
   if (!app.isPackaged) return null
   const sbomPath = join(process.resourcesPath, 'release-metadata', 'sbom.spdx.json')
@@ -231,64 +185,6 @@ function getPackagedBuildCreatedAt(): number | null {
     return Number.isFinite(createdAt) ? createdAt : null
   } catch {
     return null
-  }
-}
-
-function isReleaseNewerThanBuild(publishedAt: string, buildCreatedAt: number | null): boolean {
-  if (buildCreatedAt === null) return true
-  const releasePublishedAt = Date.parse(String(publishedAt || ''))
-  return !Number.isFinite(releasePublishedAt) || releasePublishedAt > buildCreatedAt
-}
-
-async function checkLatestAppUpdate(): Promise<AppUpdateInfo> {
-  const currentVersion = app.getVersion()
-  const checkedAt = new Date().toISOString()
-  const fallback: AppUpdateInfo = {
-    currentVersion,
-    latestVersion: currentVersion,
-    hasUpdate: false,
-    releaseUrl: PROJECT_RELEASES_URL,
-    assets: [],
-    checkedAt,
-  }
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 12_000)
-  try {
-    const response = await fetch(PROJECT_LATEST_RELEASE_API_URL, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': `GujiSmart/${currentVersion}`,
-      },
-      signal: controller.signal,
-    })
-    if (!response.ok) {
-      throw new Error(`GitHub Release 查询失败：HTTP ${response.status}`)
-    }
-    const payload: unknown = await response.json()
-    if (!isRecord(payload)) {
-      throw new Error('GitHub Release 返回内容无效')
-    }
-    const latestVersion = getStringField(payload, 'tag_name').replace(/^v/i, '') || currentVersion
-    const publishedAt = getStringField(payload, 'published_at')
-    return {
-      currentVersion,
-      latestVersion,
-      hasUpdate: compareAppVersions(latestVersion, currentVersion) > 0
-        && isReleaseNewerThanBuild(publishedAt, getPackagedBuildCreatedAt()),
-      releaseUrl: getStringField(payload, 'html_url') || PROJECT_RELEASES_URL,
-      releaseName: getStringField(payload, 'name') || undefined,
-      publishedAt: publishedAt || undefined,
-      body: getStringField(payload, 'body') || undefined,
-      assets: parseReleaseAssets(payload.assets),
-      checkedAt,
-    }
-  } catch (error) {
-    return {
-      ...fallback,
-      error: getResponseErrorMessage(error, '检查更新失败'),
-    }
-  } finally {
-    clearTimeout(timeout)
   }
 }
 
@@ -332,33 +228,7 @@ const DOCUMENT_EXPORT_EXTENSIONS: Record<string, string> = {
 
 const LLM_PROFILE_SETTINGS_KEY = 'llm_provider_profiles'
 const VISION_OCR_PROFILE_SETTINGS_KEY = 'vision_ocr_provider_profiles'
-const PADDLE_OCR_MODEL_DOCS_URL = 'https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/typescript.html'
-
-function isPaddleOcrDocParsingModel(model: unknown): boolean {
-  const value = String(model || '').trim()
-  return /^PaddleOCR-VL(?:-|$)/i.test(value) || /^PP-Structure/i.test(value)
-}
-
-function normalizePaddleOcrDocParsingModelName(model: unknown): string {
-  const value = String(model || '').trim()
-  const compact = value.replace(/[.`"'\s]/g, '')
-  const vlVersionMatch = compact.match(/^(?:Model)?PaddleOCRVL(\d+)$/)
-  if (vlVersionMatch?.[1]) {
-    const digits = vlVersionMatch[1]
-    return digits.length === 1
-      ? `PaddleOCR-VL-${digits}`
-      : `PaddleOCR-VL-${digits.slice(0, -1)}.${digits.slice(-1)}`
-  }
-  const ppStructureMatch = compact.match(/^(?:Model)?PPStructureV(\d+)$/)
-  if (ppStructureMatch?.[1]) {
-    return `PP-StructureV${ppStructureMatch[1]}`
-  }
-  const aliases: Record<string, string> = {
-    PaddleOCRVL: 'PaddleOCR-VL',
-    ModelPaddleOCRVL: 'PaddleOCR-VL',
-  }
-  return aliases[compact] || value
-}
+const PADDLE_OCR_MODEL_DOCS_URL = 'https://ai.baidu.com/ai-doc/AISTUDIO/fml7mozw5'
 
 function getPaddleOcrModelSortKey(model: string): { familyRank: number; versionParts: number[]; name: string } {
   const value = String(model || '').trim()
@@ -406,6 +276,11 @@ interface OpenAiModelItem {
 
 function getSettingValue(key: string): string {
   return isProtectedSettingKey(key) ? readProtectedSetting(key) : readPublicSetting(key)
+}
+
+function getRendererSettingsSnapshot(): SettingsMap {
+  const settings = getPublicSettingsMap()
+  return { ...settings, ocr_async_model: resolvePaddleOcrModel(settings.ocr_async_model) }
 }
 
 function setSettingValue(key: string, value: string): void {
@@ -480,7 +355,7 @@ async function fetchOpenAiCompatibleModels(baseUrl: string, apiKey: string): Pro
   }
 }
 
-async function fetchPaddleOcrModels(_apiKey: string): Promise<string[]> {
+async function fetchPaddleOcrModels(): Promise<string[]> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 10_000)
   try {
@@ -489,21 +364,13 @@ async function fetchPaddleOcrModels(_apiKey: string): Promise<string[]> {
       throw new Error(`官方模型文档请求失败，状态码 ${response.status}`)
     }
     const text = await response.text()
-    const candidates = [
-      ...text.matchAll(/PaddleOCR-VL(?:-\d+(?:\.\d+)*)?/gi),
-      ...text.matchAll(/PP-StructureV\d+/gi),
-      ...text.matchAll(/ModelPaddleOCRVL\d*/g),
-      ...text.matchAll(/PaddleOCRVL\d*/g),
-      ...text.matchAll(/ModelPPStructureV\d+/g),
-      ...text.matchAll(/PPStructureV\d+/g),
-    ]
-      .map((match) => normalizePaddleOcrDocParsingModelName(match[0]))
-      .filter(isPaddleOcrDocParsingModel)
-    const models = [...new Set(candidates)].sort(comparePaddleOcrModelsNewestFirst)
-    if (models.length === 0) {
+    const candidates = [...text.matchAll(/\b(?:PaddleOCR-VL-\d+(?:\.\d+)+|PP-StructureV\d+(?:\.\d+)*)\b/gi)]
+      .map((match) => getSupportedPaddleOcrModel(match[0]))
+      .filter((model) => model !== undefined)
+    if (candidates.length === 0) {
       throw new Error('官方模型文档中没有解析到可用于文档解析的模型')
     }
-    return models
+    return [...new Set([...BUILT_IN_PADDLE_OCR_MODELS, ...candidates])].sort(comparePaddleOcrModelsNewestFirst)
   } catch (error: unknown) {
     if (isAbortError(error)) {
       throw new Error('飞桨 OCR 官方模型列表请求超时，请检查网络')
@@ -858,6 +725,7 @@ export function registerSettingsIpc(): void {
   ipcMain.handle('settings:get', async (_event, key: string): Promise<string | null> => {
     if (isProtectedSettingKey(key)) return null
     const value = readPublicSetting(key)
+    if (key === 'ocr_async_model') return resolvePaddleOcrModel(value)
     return value || null
   })
 
@@ -911,19 +779,7 @@ export function registerSettingsIpc(): void {
     return models
   })
 
-  ipcMain.handle('settings:listPaddleOcrModels', async (event, credentialDraftRef?: string): Promise<string[]> => {
-    const draftSecret = credentialDraftRef
-      ? consumeCredentialDraft(event.sender.id, 'paddleocr_api_key', credentialDraftRef)
-      : ''
-    const savedToken = draftSecret || (() => {
-      try {
-        return acquirePaddleOcrToken().token
-      } catch {
-        return readProtectedSetting('paddleocr_api_key') || ''
-      }
-    })()
-    return fetchPaddleOcrModels(String(savedToken))
-  })
+  ipcMain.handle('settings:listPaddleOcrModels', () => fetchPaddleOcrModels())
 
   ipcMain.handle('settings:paddleOcrTokens:list', async (): Promise<PaddleOcrTokenPoolState> => {
     return getPaddleOcrTokenPoolState()
@@ -1339,7 +1195,13 @@ export function registerAppIpc(): void {
   })
 
   ipcMain.handle('app:checkForUpdates', async (): Promise<AppUpdateInfo> => {
-    return checkLatestAppUpdate()
+    const route = normalizeAppUpdateRoute(readPublicSetting('app_update_route'))
+    return checkForAppUpdate(app.getVersion(), route, getPackagedBuildCreatedAt())
+  })
+
+  ipcMain.handle('app:openUpdateDownload', async (_event, assetUrl: string, routeOverride?: string): Promise<void> => {
+    const route = normalizeAppUpdateRoute(routeOverride ?? readPublicSetting('app_update_route'))
+    await shell.openExternal(await getAppUpdateDownloadUrl(assetUrl, route))
   })
 
   ipcMain.handle('app:getPath', async (_event, name: AppPathName): Promise<string> => {

@@ -599,7 +599,7 @@ function resolveScopeDocumentIds(scope?: LibraryAiScope): string[] {
        FROM documents
        WHERE EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = documents.id AND project_scope.project_id = ?)
          AND ${activeDocumentCondition('documents')}
-       ORDER BY is_favorite DESC, updated_at DESC`,
+       ORDER BY is_favorite DESC, updated_at DESC, id ASC`,
       [activeProjectId],
     ).map((item) => item.id)
   }
@@ -613,7 +613,7 @@ function resolveScopeDocumentIds(scope?: LibraryAiScope): string[] {
        WHERE id IN (${placeholders})
          AND EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = documents.id AND project_scope.project_id = ?)
          AND ${activeDocumentCondition('documents')}
-       ORDER BY is_favorite DESC, updated_at DESC`,
+       ORDER BY is_favorite DESC, updated_at DESC, id ASC`,
       [...normalized.docIds, activeProjectId],
     ).map((item) => item.id)
   }
@@ -629,7 +629,7 @@ function resolveScopeDocumentIds(scope?: LibraryAiScope): string[] {
        WHERE df.folder_id IN (${placeholders})
          AND EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = d.id AND project_scope.project_id = ?)
          AND ${activeDocumentCondition('d')}
-       ORDER BY d.is_favorite DESC, d.updated_at DESC`,
+       ORDER BY d.is_favorite DESC, d.updated_at DESC, d.id ASC`,
       [...folderIds, activeProjectId],
     ).map((item) => item.id)
   }
@@ -643,41 +643,30 @@ function resolveScopeDocumentIds(scope?: LibraryAiScope): string[] {
     sql += ` INNER JOIN document_tags ${alias} ON d.id = ${alias}.doc_id AND ${alias}.tag_id = ?`
     params.push(tagId)
   })
-  sql += ` WHERE EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = d.id AND project_scope.project_id = ?) AND ${activeDocumentCondition('d')} GROUP BY d.id ORDER BY d.is_favorite DESC, d.updated_at DESC`
+  sql += ` WHERE EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = d.id AND project_scope.project_id = ?) AND ${activeDocumentCondition('d')} GROUP BY d.id ORDER BY d.is_favorite DESC, d.updated_at DESC, d.id ASC`
   params.push(activeProjectId)
 
   return queryAll<{ id: string }>(sql, params).map((item) => item.id)
 }
 
-function buildScopePreview(docIds: string[]): LibraryAiScopePreview {
-  if (docIds.length === 0) {
-    return { count: 0, ocrReadyCount: 0, documents: [] }
-  }
-
+function getScopeDocumentTitles(docIds: string[]): LibraryAiScopePreview['documents'] {
+  if (docIds.length === 0) return []
   const placeholders = buildInClause(docIds)
-  const documents = queryAll<{ id: string; title: string }>(
+  return queryAll<{ id: string; title: string }>(
     `SELECT id, title
      FROM documents
      WHERE id IN (${placeholders})
        AND ${activeDocumentCondition('documents')}
-     ORDER BY is_favorite DESC, updated_at DESC
-     LIMIT 500`,
-    docIds
+     ORDER BY is_favorite DESC, updated_at DESC, id ASC`,
+    docIds,
   )
-  const ocrReady = queryOne<{ count: number }>(
-    `SELECT COUNT(DISTINCT doc_id) as count
-     FROM pages p
-     INNER JOIN documents d ON d.id = p.doc_id
-     WHERE p.doc_id IN (${placeholders})
-       AND ${activeDocumentCondition('d')}
-       AND TRIM(COALESCE(p.proofed_text, '') || COALESCE(p.ocr_text, '')) != ''`,
-    docIds
-  )
+}
 
+function buildScopePreview(docIds: string[], ocrReadyCount = resolveSearchableDocumentIds(docIds).length): LibraryAiScopePreview {
   return {
     count: docIds.length,
-    ocrReadyCount: Number(ocrReady?.count || 0),
-    documents
+    ocrReadyCount,
+    documents: getScopeDocumentTitles(docIds.slice(0, 30)),
   }
 }
 
@@ -4885,15 +4874,20 @@ export function previewLibraryAiScope(scope?: LibraryAiScope): LibraryAiScopePre
   return buildScopePreview(resolveScopeDocumentIds(scope))
 }
 
+export function getLibraryAiScopeDocumentsPage(scope: LibraryAiScope, offset: number, limit: number) {
+  const docIds = resolveScopeDocumentIds(scope)
+  const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
+  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 100) : 50
+  return { documents: getScopeDocumentTitles(docIds.slice(start, start + pageSize)), total: docIds.length }
+}
+
 export async function runScopedLibraryAi(
   question: string,
   scope?: LibraryAiScope,
   options?: SearchOptions
 ): Promise<ScopedLibraryAiResponse> {
   const scopedDocIds = resolveScopeDocumentIds(scope)
-  const preview = buildScopePreview(scopedDocIds)
-
-  if (preview.count === 0) {
+  if (scopedDocIds.length === 0) {
     throw new Error('当前范围内没有可用文献，请先调整标签、文件夹或论文选择。')
   }
 
@@ -4901,6 +4895,7 @@ export async function runScopedLibraryAi(
   if (searchableDocIds.length === 0) {
     throw new Error('当前范围内还没有可用的 OCR 文本，请先完成 OCR 或文本校对。')
   }
+  const preview = buildScopePreview(scopedDocIds, searchableDocIds.length)
 
   const payload = await aiPlannedSearch(question, {
     ...options,

@@ -286,6 +286,8 @@ interface FolderDocumentPreviewRow extends FolderOverviewDocument {
   folder_id: string
 }
 
+const FOLDER_OVERVIEW_PREVIEW_LIMIT = 6
+
 type FolderContentDocumentRow = FolderOverviewDocument
 
 interface NormalizedFolderContentOptions {
@@ -383,8 +385,23 @@ function buildFolderOverview(): FolderOverviewResult {
 
   const directDocsByFolder = new Map<string, FolderOverviewDocument[]>()
   queryAll<FolderDocumentPreviewRow>(
-    `SELECT
-       df.folder_id,
+    `WITH ranked_previews AS (
+      SELECT df.folder_id, d.id, ROW_NUMBER() OVER (
+        PARTITION BY df.folder_id
+        ORDER BY COALESCE(d.updated_at, d.created_at, '') DESC, d.title ASC, d.id ASC
+      ) AS preview_rank
+      FROM folders f
+      INNER JOIN document_folders df ON df.folder_id = f.id
+      INNER JOIN documents d ON d.id = df.doc_id
+      WHERE f.library_project_id = ?
+        AND EXISTS (
+          SELECT 1 FROM library_project_documents project_scope
+          WHERE project_scope.document_id = d.id AND project_scope.project_id = f.library_project_id
+        )
+        AND COALESCE(d.import_status, '') <> 'deleting'
+    )
+    SELECT
+       preview.folder_id,
        d.id,
        d.title,
        d.author,
@@ -403,12 +420,11 @@ function buildFolderOverview(): FolderOverviewResult {
          ORDER BY p.page_num ASC
          LIMIT 1
        ) as first_page_image_path
-     FROM document_folders df
-     INNER JOIN documents d ON d.id = df.doc_id
-     WHERE EXISTS (SELECT 1 FROM library_project_documents project_scope WHERE project_scope.document_id = d.id AND project_scope.project_id = ?)
-       AND COALESCE(d.import_status, '') <> 'deleting'
-     ORDER BY COALESCE(d.updated_at, d.created_at, '') DESC, d.title ASC`,
-    [activeProjectId],
+     FROM ranked_previews preview
+     INNER JOIN documents d ON d.id = preview.id
+     WHERE preview.preview_rank <= ?
+     ORDER BY preview.folder_id, preview.preview_rank`,
+    [activeProjectId, FOLDER_OVERVIEW_PREVIEW_LIMIT],
   ).forEach((row) => {
     const current = directDocsByFolder.get(row.folder_id) || []
     current.push({
@@ -436,12 +452,12 @@ function buildFolderOverview(): FolderOverviewResult {
     if (stack.has(folderId)) return []
     stack.add(folderId)
     const byId = new Map<string, FolderOverviewDocument>()
-    ;(directDocsByFolder.get(folderId) || []).slice(0, 6).forEach((doc) => byId.set(doc.id, doc))
+    ;(directDocsByFolder.get(folderId) || []).forEach((doc) => byId.set(doc.id, doc))
     ;(childrenByParent.get(folderId) || []).forEach((childId) => {
       collectRecentDocuments(childId, stack).forEach((doc) => byId.set(doc.id, doc))
     })
     stack.delete(folderId)
-    const recent = sortRecentDocuments([...byId.values()]).slice(0, 6)
+    const recent = sortRecentDocuments([...byId.values()]).slice(0, FOLDER_OVERVIEW_PREVIEW_LIMIT)
     recentMemo.set(folderId, recent)
     return recent
   }

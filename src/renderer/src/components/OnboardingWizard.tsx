@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Alert, AutoComplete, Button, Card, Checkbox, Input, Modal, Select, Space, Spin, Steps, Tag, Typography, message } from 'antd'
 import { ApiOutlined, CheckCircleOutlined, FileSearchOutlined, KeyOutlined, RobotOutlined } from '@ant-design/icons'
 import type { SettingsMap } from '@shared/types'
+import { BUILT_IN_PADDLE_OCR_MODELS, DEFAULT_PADDLE_OCR_MODEL, resolvePaddleOcrModel } from '@shared/paddle-ocr-models'
 import { PRODUCT_NAME } from '@shared/types'
 import { useOnboardingStore } from '../stores/useOnboardingStore'
 
@@ -91,8 +92,8 @@ export default function OnboardingWizard() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [paddleApiKey, setPaddleApiKey] = useState('')
-  const [paddleModel, setPaddleModel] = useState('PaddleOCR-VL-1.6')
-  const [paddleModels, setPaddleModels] = useState<string[]>(['PaddleOCR-VL-1.6'])
+  const [paddleModel, setPaddleModel] = useState<string>(DEFAULT_PADDLE_OCR_MODEL)
+  const [paddleModels, setPaddleModels] = useState<string[]>([...BUILT_IN_PADDLE_OCR_MODELS])
   const [paddleModelsLoading, setPaddleModelsLoading] = useState(false)
   const [aiProvider, setAiProvider] = useState('DeepSeek')
   const [aiBaseUrl, setAiBaseUrl] = useState('https://api.deepseek.com/v1')
@@ -116,7 +117,7 @@ export default function OnboardingWizard() {
         if (cancelled) return
         setSettings(nextSettings)
         setPaddleApiKey('')
-        setPaddleModel(nextSettings.ocr_async_model || 'PaddleOCR-VL-1.6')
+        setPaddleModel(nextSettings.ocr_async_model || DEFAULT_PADDLE_OCR_MODEL)
         const currentAiPreset = AI_PROVIDER_PRESETS.find((preset) => preset.name === nextSettings.llm_provider) || AI_PROVIDER_PRESETS[0]
         setAiProvider(nextSettings.llm_provider || currentAiPreset.name)
         setAiBaseUrl(nextSettings.llm_base_url || currentAiPreset.baseUrl)
@@ -195,7 +196,7 @@ export default function OnboardingWizard() {
     try {
       const token = paddleApiKey.trim()
       if (token) await window.api.saveCredential('paddleocr_api_key', token)
-      await window.api.setSetting('ocr_async_model', paddleModel.trim() || 'PaddleOCR-VL-1.6')
+      await window.api.setSetting('ocr_async_model', resolvePaddleOcrModel(paddleModel))
       await window.api.setDefaultOcrEngine('paddle', 'paddle')
       await refreshSettings()
       await markStepComplete('paddle_ocr')
@@ -294,13 +295,12 @@ export default function OnboardingWizard() {
     if (kind === 'paddle') {
       setPaddleModelsLoading(true)
       try {
-        const models = await window.api.listPaddleOcrModels(paddleApiKey.trim() || undefined)
-        setPaddleModels(models.length ? models : paddleModels)
-        if (models[0]) setPaddleModel(models[0])
+        const models = await window.api.listPaddleOcrModels()
+        setPaddleModels(models)
         message.success(`已加载 ${models.length} 个 PaddleOCR 模型`)
       } catch (error) {
         console.error(error)
-        message.warning('拉取 PaddleOCR 模型失败，可继续使用默认模型')
+        message.warning('拉取 PaddleOCR 模型失败，可使用内置模型')
       } finally {
         setPaddleModelsLoading(false)
       }
@@ -420,7 +420,7 @@ export default function OnboardingWizard() {
               <Space direction="vertical" size={12} style={{ width: '100%' }}>
                 <Text strong style={{ color: 'var(--gs-text-primary)' }}>API Token</Text>
                 <Input.Password prefix={<KeyOutlined />} placeholder="粘贴 PaddleOCR API Token" value={paddleApiKey} onChange={(event) => setPaddleApiKey(event.target.value)} />
-                <Text strong style={{ color: 'var(--gs-text-primary)' }}>PDF 异步 OCR 模型</Text>
+                <Text strong style={{ color: 'var(--gs-text-primary)' }}>飞桨 OCR 模型</Text>
                 <AutoComplete options={paddleModels.map((model) => ({ value: model }))} value={paddleModel} onChange={setPaddleModel}>
                   <Input suffix={<Button type="text" size="small" loading={paddleModelsLoading} onClick={() => void handleFetchModels('paddle')}>拉取</Button>} />
                 </AutoComplete>

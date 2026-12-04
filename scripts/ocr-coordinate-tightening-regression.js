@@ -46,7 +46,7 @@ const alignServiceCoordinatesBody = sliceBetween(
 const normalizePageResultBody = sliceBetween(
   ocrSource,
   'export function normalizePageResult',
-  'interface SyncRecognitionOptions',
+  'interface ImageRecognitionOptions',
   'OCR page result normalization',
 )
 const ipcPostProcessPdfBody = sliceBetween(

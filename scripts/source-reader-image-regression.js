@@ -1,5 +1,7 @@
 const fs = require('fs')
 const path = require('path')
+const assert = require('node:assert/strict')
+const ts = require('typescript')
 
 const root = path.resolve(__dirname, '..')
 
@@ -220,4 +222,54 @@ assertIncludes(settingsIpc, 'assertAllowedRemoteImageUrl', 'remote image IPC sho
 assertIncludes(settingsIpc, "hostname !== 'pplines-online.bj.bcebos.com' && !hostname.endsWith('.bcebos.com')", 'remote image IPC should allow only trusted OCR image hosts')
 assertIncludes(settingsIpc, 'REMOTE_IMAGE_MAX_BYTES', 'remote image IPC should enforce a size limit')
 
-console.log('Source reader image regression checks passed')
+async function checkPdfRendering() {
+  const names = ['renderPdfFilePageToImage', 'renderPdfPageImage']
+  const tree = ts.createSourceFile('pdf.ts', pdfUtil, ts.ScriptTarget.Latest, true)
+  const body = names.map((name) => tree.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name)
+    .getText(tree).replace(/^export /, '')).join('\n')
+  const source = ts.transpileModule(`${body}\nreturn renderPdfFilePageToImage`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  let renders = 0
+  let cleaned = 0
+  let canceled = 0
+  let shouldTimeout = false
+  const canvases = []
+  const pdf = { numPages: 2, getPage: async (pageNum) => ({
+    getViewport: () => ({ width: 40, height: 60 }),
+    render: () => { renders += 1; return { promise: Promise.resolve(), cancel: () => { canceled += 1 } } },
+    cleanup: () => { cleaned += 1 },
+    pageNum,
+  }) }
+  const entry = { promise: Promise.resolve(pdf), pendingPageImages: new Map() }
+  const document = { createElement: () => {
+    const canvas = { getContext: () => ({}), toDataURL: () => 'fixture-image' }
+    canvases.push(canvas)
+    return canvas
+  } }
+  const withTimeout = async (promise) => {
+    if (shouldTimeout) throw new Error('fixture timeout')
+    return promise
+  }
+  const render = new Function('getCachedPdfDocument', 'document', 'withTimeout', 'applyCjkTextRenderFallback', source)(
+    () => entry, document, withTimeout, async () => {},
+  )
+  const [current, prefetch] = await Promise.all([render('fixture.pdf', 1), render('fixture.pdf', 1)])
+  assert.equal(renders, 1, 'the same active page and prefetch should share one canvas render')
+  assert.deepEqual(current, prefetch)
+  assert.equal(current.pageNum, 1)
+  await assert.rejects(render('fixture.pdf', 3), /共 2 页/)
+  assert.equal(renders, 1, 'an out-of-range request must not render the last original page')
+
+  shouldTimeout = true
+  await assert.rejects(render('fixture.pdf', 2), /fixture timeout/)
+  assert.equal(canceled, 1)
+  assert.equal(cleaned, 2)
+  assert.deepEqual(canvases.map(({ width, height }) => [width, height]), [[1, 1], [1, 1]])
+  shouldTimeout = false
+  assert.equal((await render('fixture.pdf', 2)).pageNum, 2, 'a cancelled render must be retryable')
+}
+
+checkPdfRendering()
+  .then(() => console.log('Source reader image regression checks passed'))
+  .catch((error) => { console.error(error); process.exitCode = 1 })

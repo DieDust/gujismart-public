@@ -53,7 +53,8 @@ for (const apiName of [
 
 assertIncludes(wizard, "if (token) await window.api.saveCredential('paddleocr_api_key', token)", 'PaddleOCR skip must not clear the stored credential')
 assertNotIncludes(wizard, "setSetting('paddleocr_api_key'", 'PaddleOCR credential must not use generic settings IPC')
-assertIncludes(wizard, "window.api.listPaddleOcrModels(paddleApiKey.trim() || undefined)", 'PaddleOCR model fetch should let main use the saved credential when the draft is empty')
+assertIncludes(wizard, 'window.api.listPaddleOcrModels()', 'public PaddleOCR model discovery should not pass a credential')
+assertNotIncludes(wizard, 'if (models[0]) setPaddleModel(models[0])', 'refreshing the PaddleOCR catalog should preserve the selected model')
 assertIncludes(wizard, "if (!baseUrl.trim())", 'AI model fetch should allow main to use an already saved credential')
 assertIncludes(wizard, "kind === 'vision' ? 'vision_ocr_api_key' : 'llm_api_key'", 'model drafts must be bound to the selected credential purpose')
 assertIncludes(settingsIpc, 'comparePaddleOcrModelsNewestFirst', 'PaddleOCR model list should use newest-first model sorting')

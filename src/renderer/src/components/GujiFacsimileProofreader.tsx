@@ -2566,6 +2566,7 @@ export default function GujiFacsimileProofreader({
     if (!editingBlockId) return
     updateBlockWithHistory(editingBlockId, {
       words: value,
+      raw_words: value,
     }, true)
   }, [editingBlockId, layoutEditingLocked, updateBlockWithHistory])
 

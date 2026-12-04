@@ -10,6 +10,7 @@ import { PDFDocument, rgb, StandardFonts, type PDFImage, type PDFPage, type PDFF
 import * as fontkit from '@pdf-lib/fontkit'
 import { isTocLabel, looksLikeTocText, parseTocEntries, type TocFormattedEntry } from '../shared/toc-format'
 import { deriveOcrTextFromIr, getOrBuildOcrPageIr } from '../shared/ocr-ir'
+import { decodeOcrHtmlEntities as decodeHtmlEntities } from '../shared/ocr-html-entities'
 import {
   getLayoutBlockSearchText,
   getManualLayoutSearchSegments,
@@ -433,18 +434,6 @@ const OCR_INLINE_SYMBOLS: Record<string, string> = {
   beta: 'β',
   gamma: 'γ',
   delta: 'δ',
-}
-
-function decodeHtmlEntities(value: string): string {
-  return String(value || '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_match, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number.parseInt(code, 10)))
 }
 
 function mergeOcrInlineStyle(base: OcrInlineStyle, extra?: Partial<OcrInlineStyle>): OcrInlineStyle {
@@ -2572,7 +2561,6 @@ async function exportPdfFromHtml(htmlContent: string, exportPath: string): Promi
       pageSize: 'A4',
       printBackground: true,
       preferCSSPageSize: true,
-      margins: { marginType: 'default' },
     })
 
     writeFileSync(exportPath, Buffer.from(pdfBuffer))

@@ -6,7 +6,9 @@ import { app, nativeImage } from 'electron'
 import { PDFDocument } from 'pdf-lib'
 import { getDataDir, queryOne } from './database'
 import { isAbortError } from '../shared/errors'
+import { decodeOcrHtmlEntities as decodeHtmlEntities } from '../shared/ocr-html-entities'
 import { ensureOcrResultIr } from '../shared/ocr-ir'
+import { resolvePaddleOcrModel } from '../shared/paddle-ocr-models'
 import {
   acquirePaddleOcrToken,
   isPaddleOcrTokenFailure,
@@ -157,10 +159,7 @@ interface AsyncJobStatusPayload {
   errorMessage?: string
 }
 
-const SYNC_OCR_ENDPOINT = 'https://xdaecbr3g41df7o7.aistudio-app.com/layout-parsing'
 const ASYNC_OCR_ENDPOINT = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
-export type AsyncOcrModel = 'PaddleOCR-VL-1.6' | 'PaddleOCR-VL-1.5' | 'PP-StructureV3' | (string & {})
-const DEFAULT_ASYNC_OCR_MODEL: AsyncOcrModel = 'PaddleOCR-VL-1.6'
 const DEFAULT_OCR_CONCURRENCY = 6
 const MAX_OCR_CONCURRENCY = 32
 const DEFAULT_DOC_CONCURRENCY = 3
@@ -168,7 +167,7 @@ export const MAX_DOC_CONCURRENCY = 20
 const DEFAULT_ASYNC_PDF_CHUNK_CONCURRENCY = 2
 const MAX_ASYNC_PDF_CHUNK_CONCURRENCY = 8
 const DEFAULT_HEAVY_PDF_DOCUMENT_CONCURRENCY = 2
-const MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS = 3
+const MAX_ASYNC_OCR_RESULT_ATTEMPTS = 3
 const ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX = '[async_pdf_incomplete_chunk]'
 const ASYNC_PDF_RELIABILITY_MODE_COOLDOWN_MS = 10 * 60 * 1000
 const MAX_RETRY_ATTEMPTS = 4
@@ -492,15 +491,9 @@ async function waitForAsyncPdfSubmitPacing(signal?: AbortSignal): Promise<void> 
   asyncPdfNextSubmitAt = Date.now() + intervalMs
 }
 
-function normalizeAsyncOcrModel(model: unknown): AsyncOcrModel {
-  const value = String(model || '').trim()
-  if (/^PaddleOCR-VL(?:-|$)/i.test(value) || /^PP-Structure/i.test(value)) return value
-  return DEFAULT_ASYNC_OCR_MODEL
-}
-
-function getAsyncOcrModel(): AsyncOcrModel {
+function getAsyncOcrModel(): string {
   const row = queryOne("SELECT value FROM settings WHERE key = 'ocr_async_model'") as { value?: string } | null
-  return normalizeAsyncOcrModel(row?.value || DEFAULT_ASYNC_OCR_MODEL)
+  return resolvePaddleOcrModel(row?.value)
 }
 
 function getOcrUploadTimeoutMs(): number {
@@ -795,15 +788,16 @@ export async function prepareImageForOcrUpload(filePath: string): Promise<OcrUpl
     : image
   const compressed = resized.toJPEG(settings.jpegQuality)
   const resizedSize = resized.getSize()
+  const didResize = resizedSize.width !== size.width || resizedSize.height !== size.height
 
-  if (compressed.length > 0 && compressed.length < originalBytes) {
+  if (compressed.length > 0 && (didResize || compressed.length < originalBytes)) {
     return {
       buffer: compressed,
       width: resizedSize.width,
       height: resizedSize.height,
       originalWidth: size.width,
       originalHeight: size.height,
-      resized: resizedSize.width !== size.width || resizedSize.height !== size.height,
+      resized: didResize,
     }
   }
 
@@ -2733,18 +2727,6 @@ function asLayoutBlockResults(value: unknown): LayoutBlockResult[] {
     .filter((block): block is LayoutBlockResult => Boolean(block))
 }
 
-function decodeHtmlEntities(value: string): string {
-  return String(value || '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_match, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number.parseInt(code, 10)))
-}
-
 function stripHtml(value: string): string {
   return decodeHtmlEntities(value)
     .replace(/<br\s*\/?>/gi, '\n')
@@ -3931,7 +3913,7 @@ export function normalizePageResult(layoutPage: unknown): OcrResultPayload {
   }
 }
 
-interface SyncRecognitionOptions {
+interface ImageRecognitionOptions {
   preferVertical?: boolean
   signal?: AbortSignal
 }
@@ -3946,75 +3928,21 @@ interface OcrRuntimeOptions {
   alignServiceCoordinatesToLocalImage?: boolean
 }
 
-async function requestSyncRecognition(base64Image: string, options: SyncRecognitionOptions = {}): Promise<OcrResultPayload> {
-  throwIfAborted(options.signal)
-  const imageBase64 = base64Image.replace(/^data:image\/[a-z]+;base64,/, '')
-  const preferVertical = Boolean(options.preferVertical)
+const OCR_IMAGE_UPLOAD_FORMATS = [
+  { signature: /^ffd8ff/, extension: 'jpg', mime: 'image/jpeg' },
+  { signature: /^89504e470d0a1a0a/, extension: 'png', mime: 'image/png' },
+  { signature: /^424d/, extension: 'bmp', mime: 'image/bmp' },
+  { signature: /^(?:49492a00|4d4d002a)/, extension: 'tif', mime: 'image/tiff' },
+  { signature: /^52494646[0-9a-f]{8}57454250/, extension: 'webp', mime: 'image/webp' },
+  { signature: /^47494638(?:3761|3961)/, extension: 'gif', mime: 'image/gif' },
+]
 
-  const payload = {
-    file: imageBase64,
-    fileType: 1,
-    useDocOrientationClassify: preferVertical,
-    useTextlineOrientation: preferVertical,
-    useDocUnwarping: false,
-    useChartRecognition: !preferVertical,
-    textDetLimitType: preferVertical ? 'max' : undefined,
-    textDetLimitSideLen: preferVertical ? 2000 : undefined,
-  }
-
-  const excludedTokenIds = new Set<string>()
-  while (true) {
-    const lease = acquirePaddleOcrToken(excludedTokenIds)
-    try {
-      const response = await fetchWithTimeout(SYNC_OCR_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          Authorization: `token ${lease.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal: options.signal,
-      }, getOcrUploadTimeoutMs(), 'OCR 上传超时，请在设置中调大“上传超时”，或降低上传最长边/JPEG 质量后重试。')
-
-      const data = await response.json().catch(() => ({})) as JsonRecord
-      if (!response.ok) {
-        const detail = getApiErrorMessage(data, '')
-        const error = new Error(`OCR 接口请求失败，状态码 ${response.status}${detail ? `：${detail}` : ''}`) as Error & { status?: number; code?: number | string }
-        error.status = response.status
-        const code = getApiErrorCode(data)
-        if (code !== undefined) error.code = code
-        throw error
-      }
-
-      const errorCode = readRecordValue(data, 'errorCode')
-      if (errorCode && errorCode !== 0) {
-        const error = new Error(`OCR 失败：${data.errorMsg || '未知错误'}`) as Error & { code?: number | string }
-        error.code = errorCode as number | string
-        throw error
-      }
-
-      const snakeErrorCode = readRecordValue(data, 'error_code')
-      if (snakeErrorCode && snakeErrorCode !== 0) {
-        const error = new Error(`OCR 失败：${data.error_msg || '未知错误'}`) as Error & { code?: number | string }
-        error.code = snakeErrorCode as number | string
-        throw error
-      }
-
-      const resultPayload = readRecordValue(data, 'result')
-      if (!resultPayload) {
-        throw new Error('OCR 失败：接口没有返回识别结果')
-      }
-
-      const layoutResults = asUnknownArray(readRecordValue(resultPayload, 'layoutParsingResults'))
-      const firstPage = layoutResults[0] || {}
-      return normalizePageResult(firstPage)
-    } catch (error) {
-      if (isOcrAbortError(error)) throw error
-      if (!isPaddleOcrTokenFailure(error)) throw error
-      markPaddleOcrTokenFailure(lease, error)
-      excludedTokenIds.add(lease.id)
-    }
-  }
+function createOcrImageUpload(base64Image: string): { file: Blob; filename: string } {
+  const bytes = Buffer.from(base64Image.replace(/^data:image\/[\w.+-]+;base64,/i, ''), 'base64')
+  const signature = bytes.subarray(0, 12).toString('hex')
+  const format = OCR_IMAGE_UPLOAD_FORMATS.find((candidate) => candidate.signature.test(signature))
+  if (!format) throw new Error('飞桨 OCR 无法识别图片格式，请使用 PNG、JPEG、BMP 或 TIFF 图片。')
+  return { file: new Blob([bytes], { type: format.mime }), filename: `page.${format.extension}` }
 }
 
 export function mapClockwiseOcrResultToSourcePage(
@@ -4049,30 +3977,52 @@ export function mapClockwiseOcrResultToSourcePage(
   return mapped
 }
 
-export async function recognizeImage(base64Image: string, options: SyncRecognitionOptions = {}): Promise<OcrResultPayload> {
-  let attempt = 0
-  let lastError: Error | null = null
-
-  while (attempt < MAX_RETRY_ATTEMPTS) {
-    throwIfAborted(options.signal)
-    try {
-      return await requestSyncRecognition(base64Image, options)
-    } catch (error) {
-      if (isOcrAbortError(error)) throw error
-      const failure = error as Error & { status?: number; code?: number | string }
-      lastError = failure
-      attempt += 1
-
-      if (attempt >= MAX_RETRY_ATTEMPTS || !isRetryableNetworkFailure(failure)) {
-        break
-      }
-
-      const waitMs = Math.min(8000, 600 * 2 ** (attempt - 1))
-      await sleep(waitMs, options.signal)
-    }
+export async function recognizeImage(base64Image: string, options: ImageRecognitionOptions = {}): Promise<OcrResultPayload> {
+  throwIfAborted(options.signal)
+  const model = getAsyncOcrModel()
+  const { file, filename } = createOcrImageUpload(base64Image)
+  const preferVertical = Boolean(options.preferVertical)
+  const optionalPayload = {
+    useDocOrientationClassify: preferVertical,
+    useDocUnwarping: false,
+    useLayoutDetection: true,
+    useChartRecognition: !preferVertical,
+    ...(preferVertical && model.startsWith('PaddleOCR-VL-') ? { layoutMergeBboxesMode: 'large' } : {}),
   }
+  const timeoutMs = options.signal ? 0 : getNumericSettingInRange('ocr_document_timeout_minutes', 45, 0, 720) * 60_000
+  const deadline = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
+  const signal = options.signal || deadline
+  const excludedTokenIds = new Set<string>()
+  let submission: AsyncOcrJobSubmission | undefined
+  let resultAttempts = 0
 
-  throw lastError || new Error('OCR 失败')
+  try {
+    while (true) {
+      submission ??= await submitAsyncOcrJob(file, filename, model, signal, undefined, { optionalPayload }, excludedTokenIds)
+      try {
+        const jsonUrl = await waitForAsyncOcrResult(submission.jobId, submission.lease, undefined, signal)
+        const [page] = await fetchAsyncOcrJsonLines(jsonUrl, signal)
+        if (!isJsonRecord(page)) throw new Error('飞桨 OCR 未返回单页识别结果。')
+        return normalizePageResult(page)
+      } catch (error) {
+        if (isOcrAbortError(error)) throw error
+        if (isPaddleOcrTokenFailure(error)) {
+          markPaddleOcrTokenFailure(submission.lease, error)
+          excludedTokenIds.add(submission.lease.id)
+          submission = undefined
+          resultAttempts = 0
+          continue
+        }
+        resultAttempts += 1
+        if (!isRecoverableAsyncJobError(error) || resultAttempts >= MAX_ASYNC_OCR_RESULT_ATTEMPTS) throw error
+        // Retry the accepted job instead of submitting the same image again.
+        await sleep(ASYNC_POLL_MIN_INTERVAL_MS, signal)
+      }
+    }
+  } catch (error) {
+    if (deadline?.aborted) throw new Error('单页飞桨 OCR 超过处理时限。请稍后重试，或在设置中调大“单本 OCR 超时”。')
+    throw error
+  }
 }
 
 export function isSystemicPageRecognitionFailure(error: unknown): boolean {
@@ -4189,7 +4139,7 @@ export function shouldUseAsyncPdfOcr(filePath?: string | null, pageCount = 0): b
   return true
 }
 
-function isRecoverableAsyncChunkJobError(error: unknown): boolean {
+function isRecoverableAsyncJobError(error: unknown): boolean {
   const message = String((error as Error)?.message || error || '')
   return isAsyncJobStalledError(error) || message.includes(ASYNC_RESULT_FILE_NOT_READY_PREFIX)
 }
@@ -4237,7 +4187,7 @@ interface AsyncPdfChunkResult {
 }
 
 interface RecognizePdfAsyncOptions {
-  model?: AsyncOcrModel
+  model?: string
   onChunkComplete?: (payload: AsyncPdfChunkResult) => void | Promise<void>
   collectChunkResults?: boolean
   signal?: AbortSignal
@@ -4249,17 +4199,17 @@ interface RecognizePdfAsyncOptions {
   maxWorkers?: number
 }
 
-interface AsyncPdfSubmitOptions {
+interface AsyncOcrSubmitOptions {
   pageRanges?: string
   optionalPayload?: JsonRecord
 }
 
-interface AsyncPdfJobSubmission {
+interface AsyncOcrJobSubmission {
   jobId: string
   lease: PaddleOcrTokenLease
 }
 
-function getAsyncPdfOptionalPayload(options?: PageOcrOptions, model?: AsyncOcrModel): JsonRecord | undefined {
+function getAsyncPdfOptionalPayload(options?: PageOcrOptions, model?: string): JsonRecord | undefined {
   if (model && !/^PaddleOCR-VL(?:-|$)/i.test(model) && !/^PP-Structure/i.test(model)) {
     return undefined
   }
@@ -4274,8 +4224,9 @@ function getAsyncPdfOptionalPayload(options?: PageOcrOptions, model?: AsyncOcrMo
     useChartRecognition: false,
     // Inner-only filtering can discard enclosing vertical text columns.
     layoutMergeBboxesMode: options?.profile === 'guji_print_vertical' && /^PaddleOCR-VL(?:-|$)/i.test(model || '') ? 'large' : 'small',
-    markdownIgnoreLabels: ['number', 'footnote', 'header', 'header_image', 'footer', 'footer_image', 'aside_text'],
-    returnLayoutPolygonPoints: true,
+    // Source citations often live in footnotes, so keep them in searchable text.
+    markdownIgnoreLabels: ['number', 'header', 'header_image', 'footer', 'footer_image', 'aside_text'],
+    ...(model === 'PaddleOCR-VL-1.8' ? {} : { returnLayoutPolygonPoints: true }),
   }
 }
 
@@ -4474,7 +4425,7 @@ function runQpdf(args: string[], timeoutMs: number, signal?: AbortSignal): Promi
     })
     child.on('close', (code) => {
       if (settled) return
-      if (code === 0) {
+      if (code === 0 || code === 3) {
         finish(() => resolvePromise({ stdout, stderr }))
       } else {
         finish(() => reject(new Error((stderr || stdout || `qpdf exited with code ${code}`).trim())))
@@ -4523,7 +4474,7 @@ function toQpdfPageRange(pageIndexes: number[]): string {
 async function createQpdfPageSelectionChunk(sourcePath: string, outputPath: string, pageIndexes: number[], timeoutMs = QPDF_CHUNK_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
   const pageRange = toQpdfPageRange(pageIndexes)
   if (!pageRange) throw new Error('qpdf chunk page range is empty')
-  await runQpdf([
+  const { stderr } = await runQpdf([
     '--empty',
     '--pages',
     sourcePath,
@@ -4531,6 +4482,9 @@ async function createQpdfPageSelectionChunk(sourcePath: string, outputPath: stri
     '--',
     outputPath,
   ], timeoutMs, signal)
+  if (stderr.trim() && await getQpdfPageCount(outputPath, signal) !== pageIndexes.length) {
+    throw new Error('qpdf 分片有警告，生成的页数与请求不一致。')
+  }
 }
 
 async function loadPdfDocumentForChunkPlan(filePath: string, signal?: AbortSignal): Promise<{ sourcePdf: PDFDocument; totalPages: number }> {
@@ -4969,18 +4923,31 @@ function getSafeOcrUploadFilename(filePath: string): string {
 
 async function submitAsyncPdfJob(
   filePath: string,
-  model: AsyncOcrModel,
+  model: string,
   signal?: AbortSignal,
   onQueueBusy?: (payload: { attempt: number; waitMs: number; errorMessage: string }) => void,
-  submitOptions: AsyncPdfSubmitOptions = {},
+  submitOptions: AsyncOcrSubmitOptions = {},
   excludedTokenIds: Set<string> = new Set(),
-): Promise<AsyncPdfJobSubmission> {
+): Promise<AsyncOcrJobSubmission> {
+  throwIfAborted(signal)
+  const fileBlob = await createPdfUploadBlob(filePath)
+  return submitAsyncOcrJob(fileBlob, getSafeOcrUploadFilename(filePath), model, signal, onQueueBusy, submitOptions, excludedTokenIds)
+}
+
+async function submitAsyncOcrJob(
+  file: Blob,
+  filename: string,
+  model: string,
+  signal?: AbortSignal,
+  onQueueBusy?: (payload: { attempt: number; waitMs: number; errorMessage: string }) => void,
+  submitOptions: AsyncOcrSubmitOptions = {},
+  excludedTokenIds: Set<string> = new Set(),
+): Promise<AsyncOcrJobSubmission> {
   return asyncSubmitLimit(async () => {
     let attempt = 0
     let lastError: Error | null = null
     let queueBusyStartedAt = 0
     throwIfAborted(signal)
-    const fileBlob = await createPdfUploadBlob(filePath)
     let maxAttempts = MAX_RETRY_ATTEMPTS
     let lease = acquirePaddleOcrToken(excludedTokenIds)
 
@@ -4996,14 +4963,14 @@ async function submitAsyncPdfJob(
         if (submitOptions.optionalPayload) {
           formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))
         }
-        formData.append('file', fileBlob, getSafeOcrUploadFilename(filePath))
+        formData.append('file', file, filename)
 
         const response = await fetchWithTimeout(ASYNC_OCR_ENDPOINT, {
           method: 'POST',
           headers: getAsyncAuthHeaders(lease.token),
           body: formData,
           signal,
-        }, getOcrUploadTimeoutMs(), 'PDF 上传超时，请在设置中调大“上传超时”，或稍后重试。')
+        }, getOcrUploadTimeoutMs(), '飞桨 OCR 上传超时，请在设置中调大“上传超时”，或稍后重试。')
 
         const payload = await response.json().catch(() => ({}))
         const apiErrorDetail = getApiErrorMessage(payload, '')
@@ -5068,28 +5035,22 @@ async function submitAsyncPdfJob(
   }, signal)
 }
 
-async function queryAsyncPdfJob(jobId: string, lease: PaddleOcrTokenLease, signal?: AbortSignal): Promise<AsyncJobStatusPayload> {
+async function queryAsyncOcrJob(jobId: string, lease: PaddleOcrTokenLease, signal?: AbortSignal): Promise<AsyncJobStatusPayload> {
   return asyncPollLimit(async () => {
     throwIfAborted(signal)
     const response = await fetchWithTimeout(`${ASYNC_OCR_ENDPOINT}/${jobId}`, {
       method: 'GET',
       headers: getAsyncAuthHeaders(lease.token),
       signal,
-    }, ASYNC_STATUS_QUERY_TIMEOUT_MS, 'PDF OCR 状态查询超时，正在重新查询服务端处理进度。')
+    }, ASYNC_STATUS_QUERY_TIMEOUT_MS, '飞桨 OCR 状态查询超时，正在重新查询服务端处理进度。')
 
     const payload = await response.json().catch(() => ({}))
-    if (!response.ok) {
-      const detail = getApiErrorMessage(payload, '')
-      const error = new Error(`异步 OCR 查询失败，状态码 ${response.status}${detail ? `：${detail}` : ''}`) as Error & { status?: number; code?: number | string }
+    const code = getApiErrorCode(payload)
+    if (!response.ok || code !== undefined) {
+      const detail = getApiErrorMessage(readRecordValue(payload, 'data'), '') || getApiErrorMessage(payload, response.statusText)
+      const error = new Error(`异步 OCR 查询失败${detail ? `：${detail}` : `，状态码 ${response.status}`}`) as Error & { status?: number; code?: number | string }
       error.status = response.status
-      const code = getApiErrorCode(payload)
       if (code !== undefined) error.code = code
-      throw error
-    }
-
-    if (payload?.error_code && payload.error_code !== 0) {
-      const error = new Error(`异步 OCR 查询失败：${payload.error_msg || '未知错误'}`) as Error & { code?: number | string }
-      error.code = payload.error_code
       throw error
     }
 
@@ -5097,7 +5058,7 @@ async function queryAsyncPdfJob(jobId: string, lease: PaddleOcrTokenLease, signa
   })
 }
 
-async function waitForAsyncPdfResult(jobId: string, lease: PaddleOcrTokenLease, onProgress?: (payload: AsyncJobStatusPayload) => void, signal?: AbortSignal): Promise<string> {
+async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, onProgress?: (payload: AsyncJobStatusPayload) => void, signal?: AbortSignal): Promise<string> {
   let allPagesCompletedAt = 0
   let lastProgressAt = Date.now()
   let lastProgressSignature = ''
@@ -5108,16 +5069,17 @@ async function waitForAsyncPdfResult(jobId: string, lease: PaddleOcrTokenLease, 
     pollCount += 1
     let statusPayload: AsyncJobStatusPayload
     try {
-      statusPayload = await queryAsyncPdfJob(jobId, lease, signal)
+      statusPayload = await queryAsyncOcrJob(jobId, lease, signal)
     } catch (error) {
       if (isOcrAbortError(error)) throw error
       const failure = error as Error & { status?: number; code?: number | string }
-      if (isPaddleOcrTokenFailure(failure)) throw failure
+      // Rate-limited status requests can retry the job that is already accepted.
+      if (Number(failure.code) !== 12002 && isPaddleOcrTokenFailure(failure)) throw failure
       if (!isRetryableNetworkFailure(failure)) throw failure
       statusQueryFailureStartedAt = statusQueryFailureStartedAt || Date.now()
       const waitingMs = Date.now() - statusQueryFailureStartedAt
       if (waitingMs > ASYNC_STATUS_QUERY_STALLED_TIMEOUT_MS) {
-        throw new Error(`${ASYNC_JOB_STALLED_PREFIX} PaddleOCR 状态查询长时间没有进展：${failure.message || '服务端未返回处理状态'}。软件会自动改用原 PDF 分段补跑未完成页。`)
+        throw new Error(`${ASYNC_JOB_STALLED_PREFIX} PaddleOCR 状态查询长时间没有进展：${failure.message || '服务端未返回处理状态'}。`)
       }
       onProgress?.({
         status: 'queued',
@@ -5159,7 +5121,7 @@ async function waitForAsyncPdfResult(jobId: string, lease: PaddleOcrTokenLease, 
       lastProgressSignature = progressSignature
       lastProgressAt = Date.now()
     } else if (!isWaitingInProviderQueue && Date.now() - lastProgressAt > (completedPages > 0 ? ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS : ASYNC_JOB_STALLED_TIMEOUT_MS)) {
-      throw new Error(`${ASYNC_JOB_STALLED_PREFIX} PaddleOCR 异步任务长时间没有进展，已停在 ${completedPages}/${totalPages || '?'} 页。软件会自动改用原 PDF 分段补跑未完成页。`)
+      throw new Error(`${ASYNC_JOB_STALLED_PREFIX} PaddleOCR 异步任务长时间没有进展，已停在 ${completedPages}/${totalPages || '?'} 页。`)
     }
     if (allPagesCompleted && !jsonUrl) {
       statusPayload.awaitingResultFile = true
@@ -5204,13 +5166,11 @@ async function waitForAsyncPdfResult(jobId: string, lease: PaddleOcrTokenLease, 
   }
 }
 
-function collectAsyncPagePayloads(payload: unknown, model?: AsyncOcrModel): unknown[] {
+function collectAsyncPagePayloads(payload: unknown): unknown[] {
   const result = firstRecordValue(payload, ['result', 'data']) || payload
   const pagePayloads: unknown[] = []
 
-  if (((model && model.startsWith('PaddleOCR-VL-')) || model === 'PP-StructureV3') && Array.isArray(readRecordValue(result, 'layoutParsingResults'))) {
-    pagePayloads.push(...asUnknownArray(readRecordValue(result, 'layoutParsingResults')))
-  } else if (Array.isArray(readRecordValue(result, 'layoutParsingResults'))) {
+  if (Array.isArray(readRecordValue(result, 'layoutParsingResults'))) {
     pagePayloads.push(...asUnknownArray(readRecordValue(result, 'layoutParsingResults')))
   } else if (Array.isArray(readRecordValue(result, 'ocrResults'))) {
     pagePayloads.push(...asUnknownArray(readRecordValue(result, 'ocrResults')))
@@ -5218,7 +5178,7 @@ function collectAsyncPagePayloads(payload: unknown, model?: AsyncOcrModel): unkn
     pagePayloads.push(...asUnknownArray(readRecordValue(result, 'pages')))
   } else if (Array.isArray(result)) {
     for (const item of result) {
-      pagePayloads.push(...collectAsyncPagePayloads(item, model))
+      pagePayloads.push(...collectAsyncPagePayloads(item))
     }
   } else if (
     isJsonRecord(result)
@@ -5230,14 +5190,14 @@ function collectAsyncPagePayloads(payload: unknown, model?: AsyncOcrModel): unkn
   return pagePayloads
 }
 
-function parseAsyncPdfResultPayloadText(content: string, model: AsyncOcrModel): unknown[] {
+function parseAsyncOcrResultPayloadText(content: string): unknown[] {
   const pagePayloads: unknown[] = []
   const trimmedContent = content.trim()
   if (!trimmedContent) return pagePayloads
 
   if (trimmedContent.startsWith('{') || trimmedContent.startsWith('[')) {
     try {
-      pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmedContent), model))
+      pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmedContent)))
       if (pagePayloads.length > 0) return pagePayloads
     } catch {
       // Fall through to JSONL parsing.
@@ -5249,7 +5209,7 @@ function parseAsyncPdfResultPayloadText(content: string, model: AsyncOcrModel): 
     const trimmed = lines[index].trim()
     if (!trimmed) continue
     try {
-      pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmed), model))
+      pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmed)))
     } catch (error) {
       console.warn('[OCR] Failed to parse async result line', error)
     }
@@ -5257,11 +5217,11 @@ function parseAsyncPdfResultPayloadText(content: string, model: AsyncOcrModel): 
   return pagePayloads
 }
 
-function collectAsyncPdfJsonLine(line: string, model: AsyncOcrModel, pagePayloads: unknown[], warnOnError: boolean): boolean {
+function collectAsyncOcrJsonLine(line: string, pagePayloads: unknown[], warnOnError: boolean): boolean {
   const trimmed = line.trim()
   if (!trimmed) return false
   try {
-    pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmed), model))
+    pagePayloads.push(...collectAsyncPagePayloads(JSON.parse(trimmed)))
     return true
   } catch (error) {
     if (warnOnError) console.warn('[OCR] Failed to parse async result line', error)
@@ -5316,7 +5276,7 @@ function readAsyncResultChunkWithTimeout(
   })
 }
 
-async function fetchAsyncPdfJsonLines(jsonUrl: string, model: AsyncOcrModel, signal?: AbortSignal): Promise<unknown[]> {
+async function fetchAsyncOcrJsonLines(jsonUrl: string, signal?: AbortSignal): Promise<unknown[]> {
   throwIfAborted(signal)
   const response = await fetchWithTimeout(jsonUrl, { signal }, ASYNC_RESULT_DOWNLOAD_IDLE_TIMEOUT_MS, `${ASYNC_RESULT_FILE_NOT_READY_PREFIX} 异步 OCR 结果下载超时，请稍后重试。`)
   if (!response.ok) {
@@ -5325,7 +5285,7 @@ async function fetchAsyncPdfJsonLines(jsonUrl: string, model: AsyncOcrModel, sig
 
   const reader = response.body?.getReader()
   if (!reader) {
-    return parseAsyncPdfResultPayloadText(await response.text(), model)
+    return parseAsyncOcrResultPayloadText(await response.text())
   }
 
   const pagePayloads: unknown[] = []
@@ -5350,7 +5310,7 @@ async function fetchAsyncPdfJsonLines(jsonUrl: string, model: AsyncOcrModel, sig
       const line = buffer.slice(0, newlineIndex)
       buffer = buffer.slice(newlineIndex + newlineLength)
       const warnOnLineError = parsedJsonLine || !looksLikeWholeJsonFallback(fallbackContent)
-      if (collectAsyncPdfJsonLine(line, model, pagePayloads, warnOnLineError)) {
+      if (collectAsyncOcrJsonLine(line, pagePayloads, warnOnLineError)) {
         parsedJsonLine = true
         fallbackContent = ''
       }
@@ -5366,13 +5326,13 @@ async function fetchAsyncPdfJsonLines(jsonUrl: string, model: AsyncOcrModel, sig
   }
 
   const tail = `${buffer}${decoder.decode()}`
-  if (tail.trim() && collectAsyncPdfJsonLine(tail, model, pagePayloads, false)) {
+  if (tail.trim() && collectAsyncOcrJsonLine(tail, pagePayloads, false)) {
     parsedJsonLine = true
     fallbackContent = ''
   }
 
   if (!parsedJsonLine && fallbackContent.trim()) {
-    return parseAsyncPdfResultPayloadText(fallbackContent, model)
+    return parseAsyncOcrResultPayloadText(fallbackContent)
   }
 
   return pagePayloads
@@ -5421,7 +5381,7 @@ async function normalizeAsyncPdfChunkResults(pagePayloads: unknown[], chunk: Pdf
 }
 
 export async function recognizePdfAsync(filePath: string, onProgress?: (payload: AsyncJobStatusPayload) => void, options?: RecognizePdfAsyncOptions): Promise<Array<OcrResultPayload | null>> {
-  const model = normalizeAsyncOcrModel(options?.model || getAsyncOcrModel())
+  const model = options?.model ? resolvePaddleOcrModel(options.model) : getAsyncOcrModel()
   const signal = options?.signal
   const optionalPayload = getAsyncPdfOptionalPayload(options?.ocrOptions, model)
   throwIfAborted(signal)
@@ -5545,14 +5505,14 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
       })
       let normalizedChunkResults: Array<OcrResultPayload | null> = []
       // Keep the accepted job across status/result retries to avoid charging twice.
-      let pendingSubmission: AsyncPdfJobSubmission | null = null
-      for (let resultAttempt = 1; resultAttempt <= MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS; resultAttempt += 1) {
+      let pendingSubmission: AsyncOcrJobSubmission | null = null
+      for (let resultAttempt = 1; resultAttempt <= MAX_ASYNC_OCR_RESULT_ATTEMPTS; resultAttempt += 1) {
         try {
           normalizedChunkResults = await asyncPdfJobLimit(async () => {
           const excludedTokenIds = new Set<string>()
           let jsonUrl = ''
           while (!jsonUrl) {
-            const submission: AsyncPdfJobSubmission = pendingSubmission || await submitAsyncPdfJob(chunk.filePath, model, signal, (queuePayload) => {
+            const submission: AsyncOcrJobSubmission = pendingSubmission || await submitAsyncPdfJob(chunk.filePath, model, signal, (queuePayload) => {
               onProgress?.({
                 status: 'queued',
                 state: 'queued',
@@ -5572,7 +5532,7 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
             }, { pageRanges: chunk.pageRanges, optionalPayload }, excludedTokenIds)
             pendingSubmission = submission
             try {
-              jsonUrl = await waitForAsyncPdfResult(submission.jobId, submission.lease, (payload) => {
+              jsonUrl = await waitForAsyncOcrResult(submission.jobId, submission.lease, (payload) => {
                 const chunkCompleted = getChunkCompletedPages(chunk, payload)
                 const chunkTotal = getTotalPages(payload, chunk.uploadPageCount || chunk.pageCount)
                 completedByChunk[chunkIndex] = Math.max(completedByChunk[chunkIndex] || 0, chunkCompleted)
@@ -5613,18 +5573,18 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
             }
           }
           throwIfAborted(signal)
-          const pagePayloads = await fetchAsyncPdfJsonLines(jsonUrl, model, signal)
+          const pagePayloads = await fetchAsyncOcrJsonLines(jsonUrl, signal)
             return normalizeAsyncPdfChunkResults(pagePayloads, chunk, signal)
           }, signal)
         } catch (error) {
           const shouldSwitchWholePdfToChunks = !pendingSubmission && chunk.fallbackWholePdf && !plan.requireFullFileUpload
-          if (pendingSubmission && isRecoverableAsyncChunkJobError(error) && resultAttempt >= MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS) {
+          if (pendingSubmission && isRecoverableAsyncJobError(error) && resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS) {
             throw Object.assign(new Error('服务端任务结果持续未就绪，已停止自动重提以避免重复计费；已保存的页面不受影响。请先确认服务端任务状态，再决定是否重新识别。'), { cause: error })
           }
           if (
-            !isRecoverableAsyncChunkJobError(error)
+            !isRecoverableAsyncJobError(error)
             || shouldSwitchWholePdfToChunks
-            || resultAttempt >= MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS
+            || resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS
           ) {
             throw error
           }
@@ -5634,10 +5594,10 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
             status: pendingSubmission ? 'running' : 'queued',
             state: pendingSubmission ? 'running' : 'queued',
             errorMessage: pendingSubmission
-              ? `服务端尚未返回完整结果，正在继续查询第 ${chunkStartPage}-${chunkEndPage} 页的原任务，不重复上传（${resultAttempt + 1}/${MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS}）`
+              ? `服务端尚未返回完整结果，正在继续查询第 ${chunkStartPage}-${chunkEndPage} 页的原任务，不重复上传（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
               : switchedToReliabilityMode
-              ? `当前分片与服务端暂时失联，已切换稳健模式并自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS}）`
-              : `当前分片与服务端暂时失联，正在自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS}）`,
+              ? `当前分片与服务端暂时失联，已切换稳健模式并自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
+              : `当前分片与服务端暂时失联，正在自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
             chunkIndex: chunkIndex + 1,
             totalChunks,
             chunkStartPage,
@@ -5660,15 +5620,15 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
           : `${chunkStartPage}-${chunkEndPage}`
         pendingSubmission = null
         const switchedToReliabilityMode = activateAsyncPdfReliabilityMode()
-        if (resultAttempt >= MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS) {
+        if (resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS) {
           throw new Error(`${ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX} 第 ${missingSummary} 页未返回完整 OCR 结果，已停止重复提交并转入失败页补跑。`)
         }
         onProgress?.({
           status: 'queued',
           state: 'queued',
           errorMessage: switchedToReliabilityMode
-            ? `第 ${missingSummary} 页结果不完整，已临时切换稳健模式并串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS}）`
-            : `第 ${missingSummary} 页结果不完整，正在串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS}）`,
+            ? `第 ${missingSummary} 页结果不完整，已临时切换稳健模式并串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
+            : `第 ${missingSummary} 页结果不完整，正在串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
           chunkIndex: chunkIndex + 1,
           totalChunks,
           chunkStartPage,

@@ -12,7 +12,10 @@ async function run() {
     import React, { useState } from 'react';
     import { createRoot } from 'react-dom/client';
     import TextEditor from './src/renderer/src/components/TextEditor';
-    const initial = { layout_result: [{ label: 'text', words: 'Original evidence', raw_words: 'Original evidence', reading_order: 0, location: { left: 10, top: 10, width: 300, height: 60 } }] };
+    const initial = { layout_result: [
+      { label: 'text', words: 'Original evidence', raw_words: 'Original evidence', reading_order: 0, location: { left: 10, top: 10, width: 300, height: 60 } },
+      { label: 'text', words: 'Edited in layout', raw_words: 'Old OCR text', segmentation_source: 'manual', reading_order: 1, location: { left: 10, top: 80, width: 300, height: 60 } }
+    ] };
     window.fixture = { writes: [], delay: 50 };
     function Fixture() {
       const [page, setPage] = useState({ id: 'page-a', ocr: initial, echo: undefined });
@@ -36,8 +39,11 @@ async function run() {
     page.on('pageerror', (error) => errors.push(error.message))
     await page.getByText('Original evidence', { exact: true }).dblclick()
     await page.getByRole('textbox').fill('Corrected evidence')
-    await page.getByRole('button', { name: /保存/ }).click()
+    await page.getByRole('textbox').press('Control+s')
     await page.waitForFunction(() => window.fixture.writes.length === 1)
+    const saved = await page.evaluate(() => window.fixture.writes[0].payload)
+    assert.equal(saved.ocr_result.layout_result[1].words, 'Edited in layout', 'saving an adjacent row must retain an earlier layout edit')
+    assert.match(saved.proofed_text, /Edited in layout/)
     await page.waitForTimeout(160)
     assert(await page.getByTitle('撤销', { exact: true }).isEnabled(), 'server acknowledgement must preserve undo')
     await page.getByTitle('撤销', { exact: true }).click()

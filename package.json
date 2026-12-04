@@ -1,6 +1,6 @@
 {
   "name": "gujismart",
-  "version": "1.2.36",
+  "version": "1.2.37",
   "description": "文献管理（GujiSmart） - 面向古籍与通用文献的研究工作台",
   "main": "./out/main/index.js",
   "author": "DieDust",
@@ -169,9 +169,9 @@
     "@napi-rs/canvas": "^0.1.100",
     "@pdf-lib/fontkit": "^1.1.1",
     "archiver": "^8.0.0",
-    "better-sqlite3": "^12.10.0",
-    "brace-expansion": "^5.0.9",
-    "fast-xml-parser": "^5.8.0",
+    "better-sqlite3": "^12.11.1",
+    "brace-expansion": "^5.0.12",
+    "fast-xml-parser": "^5.12.1",
     "flexsearch": "^0.7.43",
     "jszip": "^3.10.1",
     "opencc-js": "^1.3.1",
@@ -187,7 +187,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "antd": "^5.24.0",
     "cytoscape": "^3.34.3",
-    "electron": "^39.8.10",
+    "electron": "^42.11.17",
     "electron-builder": "^26.15.3",
     "electron-vite": "^3.0.0",
     "epubjs": "^0.3.93",
@@ -203,7 +203,7 @@
     "rehype-raw": "^7.0.0",
     "remark-gfm": "^4.0.1",
     "typescript": "^5.7.3",
-    "vite": "^6.4.3",
+    "vite": "^6.4.4",
     "zustand": "^5.0.3"
   },
   "build": {
@@ -317,10 +317,15 @@
     "@xmldom/xmldom": "^0.9.10",
     "extract-zip": "$extract-zip",
     "esbuild": "^0.28.1",
-    "brace-expansion": "^5.0.9",
-    "fast-uri": "^3.1.5",
+    "brace-expansion": "$brace-expansion",
+    "cross-spawn@7": "^7.1.0",
+    "fast-uri": "^3.1.9",
+    "fast-xml-parser@5": "$fast-xml-parser",
     "js-yaml": "^4.3.0",
     "postcss": "^8.5.23",
-    "tar": "^7.5.22"
+    "minimatch@>=7": "^11.0.8",
+    "source-map-js": "^1.2.2",
+    "tar": "^7.5.22",
+    "undici@6": "^6.29.1"
   }
 }

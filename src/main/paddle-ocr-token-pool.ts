@@ -116,9 +116,9 @@ function failureMessage(error: unknown): string {
 function failureStatus(error: unknown): number {
   const record = error as { status?: unknown; code?: unknown }
   const status = Number(record?.status || 0)
-  if (status === 403 || status === 429) return status
+  if (status === 401 || status === 403 || status === 429) return status
   const code = Number(record?.code || 0)
-  return code === 403 || code === 429 ? code : status
+  return code === 401 || code === 403 || code === 429 ? code : status
 }
 
 /**
@@ -152,6 +152,7 @@ function classifyTokenFailure(error: unknown, redactSecret = ''): {
   message: string
 } {
   const httpStatus = failureStatus(error)
+  const code = Number((error as { code?: unknown })?.code || 0)
   const rawMessage = failureMessage(error)
   const message = (redactSecret
     ? rawMessage.split(redactSecret).join('[redacted]')
@@ -159,7 +160,7 @@ function classifyTokenFailure(error: unknown, redactSecret = ''): {
   ).slice(0, 240)
 
   // Prefer explicit quota wording even when HTTP status is 429.
-  if (isQuotaExhaustionMessage(message)) {
+  if (code === 12001 || isQuotaExhaustionMessage(message)) {
     return {
       status: 'quota_exhausted',
       until: nextDailyQuotaReset(),
@@ -167,7 +168,7 @@ function classifyTokenFailure(error: unknown, redactSecret = ''): {
     }
   }
   // "429 请求频率过高" is temporary throttling, not daily page quota.
-  if (isRateLimitMessage(message) || httpStatus === 429) {
+  if (code === 12002 || isRateLimitMessage(message) || httpStatus === 429) {
     return {
       status: 'rate_limited',
       until: Date.now() + RATE_LIMIT_COOLDOWN_MS,
@@ -303,7 +304,7 @@ export function isPaddleOcrTokenFailure(error: unknown): boolean {
   const message = failureMessage(error)
   if (isProviderQueueBusyMessage(message)) return false
   if (code === 10010) return false
-  if (status === 403 || status === 429) return true
+  if (status === 401 || status === 403 || status === 429 || code === 12001 || code === 12002) return true
   return isQuotaExhaustionMessage(message) || isRateLimitMessage(message) || isInvalidTokenMessage(message)
 }
 

@@ -32,18 +32,24 @@ const uploadBlobHelper = sliceBetween(
 const submitAsyncPdfJobBody = sliceBetween(
   ocrSource,
   'async function submitAsyncPdfJob',
-  'async function queryAsyncPdfJob',
+  'async function submitAsyncOcrJob',
   'async PDF submit',
 )
-const queryAsyncPdfJobBody = sliceBetween(
+const submitAsyncOcrJobBody = sliceBetween(
   ocrSource,
-  'async function queryAsyncPdfJob',
-  'async function waitForAsyncPdfResult',
+  'async function submitAsyncOcrJob',
+  'async function queryAsyncOcrJob',
+  'async OCR submit',
+)
+const queryAsyncOcrJobBody = sliceBetween(
+  ocrSource,
+  'async function queryAsyncOcrJob',
+  'async function waitForAsyncOcrResult',
   'async PDF status query',
 )
-const waitForAsyncPdfResultBody = sliceBetween(
+const waitForAsyncOcrResultBody = sliceBetween(
   ocrSource,
-  'async function waitForAsyncPdfResult',
+  'async function waitForAsyncOcrResult',
   'function collectAsyncPagePayloads',
   'async PDF status polling',
 )
@@ -77,9 +83,9 @@ const prepareImageForOcrUploadBody = sliceBetween(
   'function smoothSeries',
   'OCR image upload preparation',
 )
-const fetchAsyncPdfJsonLinesBody = sliceBetween(
+const fetchAsyncOcrJsonLinesBody = sliceBetween(
   ocrSource,
-  'async function fetchAsyncPdfJsonLines',
+  'async function fetchAsyncOcrJsonLines',
   'function getChunkCompletedPages',
   'async PDF result parsing',
 )
@@ -161,8 +167,8 @@ assert(
 )
 assert(
   ocrSource.includes('function getSafeOcrUploadFilename')
-    && submitAsyncPdfJobBody.includes("formData.append('file', fileBlob, getSafeOcrUploadFilename(filePath))")
-    && !submitAsyncPdfJobBody.includes("formData.append('file', fileBlob, basename(filePath))"),
+    && submitAsyncPdfJobBody.includes('submitAsyncOcrJob(fileBlob, getSafeOcrUploadFilename(filePath), model')
+    && submitAsyncOcrJobBody.includes("formData.append('file', file, filename)"),
   'submitAsyncPdfJob should upload PDFs with an ASCII-safe filename so PaddleOCR jobs do not stall on CJK filenames.',
 )
 assert(
@@ -177,7 +183,7 @@ assert(
     && !asyncPdfOptionalPayloadBody.includes('use_doc_preprocessor')
     && !asyncPdfOptionalPayloadBody.includes('use_doc_unwarping')
     && !asyncPdfOptionalPayloadBody.includes('merge_layout_blocks')
-    && submitAsyncPdfJobBody.includes("formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))")
+    && submitAsyncOcrJobBody.includes("formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))")
     && recognizePdfAsyncBody.includes('const optionalPayload = getAsyncPdfOptionalPayload(options?.ocrOptions, model)')
     && recognizePdfAsyncBody.includes('{ pageRanges: chunk.pageRanges, optionalPayload }'),
   'Async PDF OCR should send official camelCase PaddleOCR web settings that avoid ignored options and document-preprocessor coordinate drift.',
@@ -210,7 +216,7 @@ assert(
   'Foreground async PDF OCR save must not materialize missing local page images before saving service-coordinate results.',
 )
 assert(
-  submitAsyncPdfJobBody.includes("formData.append('pageRanges', submitOptions.pageRanges)")
+  submitAsyncOcrJobBody.includes("formData.append('pageRanges', submitOptions.pageRanges)")
     && createPdfChunkFromPlanBody.includes('const pageRanges = isFullPageSelection ? undefined : toQpdfPageRange(sourcePageIndexes)')
     && createPdfChunkFromPlanBody.includes('targetPageIndexes.slice(targetCursor, targetCursor + Math.max(0, pagesPerChunk))')
     && createPdfChunkFromPlanBody.includes('pageRanges,')
@@ -245,9 +251,9 @@ assert(
   ocrSource.includes('const ASYNC_OCR_QUEUE_BUSY_RETRY_ATTEMPTS = 60')
     && ocrSource.includes('function isAsyncOcrQueueBusyError')
     && ocrSource.includes('提交队列已满')
-    && submitAsyncPdfJobBody.includes('const queueBusy = isAsyncOcrQueueBusyError(failure)')
-    && submitAsyncPdfJobBody.includes('maxAttempts = Math.max(maxAttempts, ASYNC_OCR_QUEUE_BUSY_RETRY_ATTEMPTS)')
-    && submitAsyncPdfJobBody.includes('? Math.min(60000, 5000 * 2 ** Math.min(4, attempt - 1))')
+    && submitAsyncOcrJobBody.includes('const queueBusy = isAsyncOcrQueueBusyError(failure)')
+    && submitAsyncOcrJobBody.includes('maxAttempts = Math.max(maxAttempts, ASYNC_OCR_QUEUE_BUSY_RETRY_ATTEMPTS)')
+    && submitAsyncOcrJobBody.includes('? Math.min(60000, 5000 * 2 ** Math.min(4, attempt - 1))')
     && ocrSource.includes('if (isAsyncOcrQueueBusyError(failure)) return false'),
   'Async PDF OCR should wait and retry when PaddleOCR reports a full submission queue instead of marking documents failed.',
 )
@@ -421,7 +427,7 @@ assert(
   'OCR image upload preparation should not eagerly read the original image before attempting compression',
 )
 assert(
-  prepareImageForOcrUploadBody.includes('compressed.length > 0 && compressed.length < originalBytes'),
+  prepareImageForOcrUploadBody.includes('compressed.length > 0 && (didResize || compressed.length < originalBytes)'),
   'OCR image upload preparation should keep the smaller upload payload decision',
 )
 assert(
@@ -431,7 +437,7 @@ assert(
 assert(
   prepareImageForOcrUploadBody.includes('width: resizedSize.width')
     && prepareImageForOcrUploadBody.includes('originalWidth: size.width')
-    && prepareImageForOcrUploadBody.includes('resized: resizedSize.width !== size.width || resizedSize.height !== size.height'),
+    && prepareImageForOcrUploadBody.includes('resized: didResize'),
   'OCR image upload preparation should return uploaded-image dimensions so OCR coordinates can be rescaled to the page image.',
 )
 assert(
@@ -521,18 +527,18 @@ assert(
   'Async PDF upload workers should keep processing later chunks after one fails, then wait for all workers before starting recovery.',
 )
 assert(
-  ocrSource.includes('const MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS = 3')
+  ocrSource.includes('const MAX_ASYNC_OCR_RESULT_ATTEMPTS = 3')
     && ocrSource.includes("const ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX = '[async_pdf_incomplete_chunk]'")
     && ocrSource.includes('const ASYNC_PDF_RELIABILITY_MODE_COOLDOWN_MS = 10 * 60 * 1000')
     && ocrSource.includes('function activateAsyncPdfReliabilityMode')
-    && ocrSource.includes('function isRecoverableAsyncChunkJobError')
+    && ocrSource.includes('function isRecoverableAsyncJobError')
     && recognizePdfAsyncBody.includes('normalizedChunkResults = await asyncPdfJobLimit(async () => {')
     && recognizePdfAsyncBody.includes('const switchedToReliabilityMode = activateAsyncPdfReliabilityMode()')
     && recognizePdfAsyncBody.includes('已临时切换稳健模式并串行重试当前分片')
     && recognizePdfAsyncBody.includes('当前分片与服务端暂时失联')
     && recognizePdfAsyncBody.includes('continue')
     && recognizePdfAsyncBody.includes('missingResultOffsets')
-    && recognizePdfAsyncBody.includes('resultAttempt >= MAX_ASYNC_PDF_CHUNK_RESULT_ATTEMPTS')
+    && recognizePdfAsyncBody.includes('resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS')
     && recognizePdfAsyncBody.indexOf('missingResultOffsets.length === 0')
       < recognizePdfAsyncBody.indexOf('await runChunkCompleteCallbackSerially({'),
   'Incomplete async PDF chunks should switch the shared provider gate to serial reliability mode before resubmission and before completion callbacks can persist missing pages.',
@@ -549,26 +555,26 @@ assert(
 )
 assert(
   ocrSource.includes('const ASYNC_STATUS_QUERY_TIMEOUT_MS = 30 * 1000')
-    && queryAsyncPdfJobBody.includes('ASYNC_STATUS_QUERY_TIMEOUT_MS')
-    && !queryAsyncPdfJobBody.includes('getOcrUploadTimeoutMs()'),
+    && queryAsyncOcrJobBody.includes('ASYNC_STATUS_QUERY_TIMEOUT_MS')
+    && !queryAsyncOcrJobBody.includes('getOcrUploadTimeoutMs()'),
   'Async PDF status queries should use a short dedicated timeout instead of the long upload timeout.',
 )
 assert(
-  waitForAsyncPdfResultBody.includes('try {')
-    && waitForAsyncPdfResultBody.includes('statusPayload = await queryAsyncPdfJob(jobId, lease, signal)')
-    && waitForAsyncPdfResultBody.includes('retryingStatusQuery: true')
-    && waitForAsyncPdfResultBody.includes('statusQueryError: failure.message')
+  waitForAsyncOcrResultBody.includes('try {')
+    && waitForAsyncOcrResultBody.includes('statusPayload = await queryAsyncOcrJob(jobId, lease, signal)')
+    && waitForAsyncOcrResultBody.includes('retryingStatusQuery: true')
+    && waitForAsyncOcrResultBody.includes('statusQueryError: failure.message')
     && ocrSource.includes('const ASYNC_STATUS_QUERY_STALLED_TIMEOUT_MS = 90 * 1000')
-    && waitForAsyncPdfResultBody.includes('waitingMs > ASYNC_STATUS_QUERY_STALLED_TIMEOUT_MS')
-    && waitForAsyncPdfResultBody.includes('await sleep(getAsyncPollDelayMs({'),
+    && waitForAsyncOcrResultBody.includes('waitingMs > ASYNC_STATUS_QUERY_STALLED_TIMEOUT_MS')
+    && waitForAsyncOcrResultBody.includes('await sleep(getAsyncPollDelayMs({'),
   'Async PDF polling should retry transient status-query failures, then automatically resubmit only the affected chunk after a bounded outage.',
 )
 assert(
   ocrSource.includes("const ASYNC_JOB_STALLED_PREFIX = '[async_job_stalled]'")
     && ocrSource.includes('const ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS = 3 * 60 * 1000')
     && ocrSource.includes('const ASYNC_PDF_STALLED_PAGE_RANGE_CHUNK_SIZE = 10')
-    && waitForAsyncPdfResultBody.includes('completedPages > 0 ? ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS : ASYNC_JOB_STALLED_TIMEOUT_MS')
-    && waitForAsyncPdfResultBody.includes('ASYNC_JOB_STALLED_PREFIX')
+    && waitForAsyncOcrResultBody.includes('completedPages > 0 ? ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS : ASYNC_JOB_STALLED_TIMEOUT_MS')
+    && waitForAsyncOcrResultBody.includes('ASYNC_JOB_STALLED_PREFIX')
     && ocrSource.includes('function isAsyncJobStalledError')
     && ocrSource.includes('function createPageRangeRetryPlanFromWholePdf')
     && recognizePdfAsyncBody.includes('const stalledWholePdfJob = isAsyncJobStalledError(error)')
@@ -586,21 +592,21 @@ assert(
 )
 assert(
   ocrSource.includes('ASYNC_RESULT_PARSE_YIELD_LINE_INTERVAL')
-    && fetchAsyncPdfJsonLinesBody.includes('await yieldToEventLoop()')
-    && fetchAsyncPdfJsonLinesBody.includes('throwIfAborted(signal)')
-    && fetchAsyncPdfJsonLinesBody.includes('response.body?.getReader()')
-    && fetchAsyncPdfJsonLinesBody.includes('new TextDecoder()')
+    && fetchAsyncOcrJsonLinesBody.includes('await yieldToEventLoop()')
+    && fetchAsyncOcrJsonLinesBody.includes('throwIfAborted(signal)')
+    && fetchAsyncOcrJsonLinesBody.includes('response.body?.getReader()')
+    && fetchAsyncOcrJsonLinesBody.includes('new TextDecoder()')
     && ocrSource.includes('function readAsyncResultChunkWithTimeout')
-    && fetchAsyncPdfJsonLinesBody.includes('await readAsyncResultChunkWithTimeout(reader, signal)')
-    && fetchAsyncPdfJsonLinesBody.includes('buffer.search(/\\r?\\n/)')
-    && fetchAsyncPdfJsonLinesBody.includes('collectAsyncPdfJsonLine(line, model, pagePayloads')
-    && fetchAsyncPdfJsonLinesBody.includes('parseAsyncPdfResultPayloadText(await response.text(), model)')
-    && fetchAsyncPdfJsonLinesBody.includes('parseAsyncPdfResultPayloadText(fallbackContent, model)'),
+    && fetchAsyncOcrJsonLinesBody.includes('await readAsyncResultChunkWithTimeout(reader, signal)')
+    && fetchAsyncOcrJsonLinesBody.includes('buffer.search(/\\r?\\n/)')
+    && fetchAsyncOcrJsonLinesBody.includes('collectAsyncOcrJsonLine(line, pagePayloads')
+    && fetchAsyncOcrJsonLinesBody.includes('parseAsyncOcrResultPayloadText(await response.text())')
+    && fetchAsyncOcrJsonLinesBody.includes('parseAsyncOcrResultPayloadText(fallbackContent)'),
   'Async PDF JSONL result parsing should stream response.body incrementally, remain cancelable, and preserve whole-JSON fallback',
 )
 assert(
-  !fetchAsyncPdfJsonLinesBody.includes('const content = await response.text()')
-    && !fetchAsyncPdfJsonLinesBody.includes('const lines = content.split'),
+  !fetchAsyncOcrJsonLinesBody.includes('const content = await response.text()')
+    && !fetchAsyncOcrJsonLinesBody.includes('const lines = content.split'),
   'Async PDF result parsing should not eagerly read and split the whole result file in the streaming path',
 )
 assert(

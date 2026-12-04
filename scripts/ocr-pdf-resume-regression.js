@@ -23,7 +23,7 @@ writeFileSync(databaseStubPath, `
         enabled: true,
       }],
     })],
-    ['ocr_async_model', 'PaddleOCR-VL-1.6'],
+    ['ocr_async_model', 'PaddleOCR-VL-1.5'],
     ['ocr_async_pdf_chunk_concurrency', '1'],
     ['ocr_upload_timeout_seconds', '10'],
   ])
@@ -768,15 +768,80 @@ async function runTokenFailoverChunkResumeScenario(ocr, pdfPath) {
   assert.deepStrictEqual(chunks.map((chunk) => chunk.sourcePageIndexes[0]), [0, 100, 200])
 }
 
+async function runPaddle18Scenario(ocr, pdfPath) {
+  const endpoint = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=', 'base64')
+  const uploads = []
+  let imagePolls = 0
+  let imageDownloads = 0
+  global.fetch = async (input, init = {}) => {
+    const url = String(input)
+    if (url === endpoint && init.method === 'POST') {
+      const file = init.body.get('file')
+      const pdf = file.type === 'application/pdf'
+      const jobId = pdf ? 'pdf' : 'image'
+      assert.strictEqual(init.headers.Authorization, 'Bearer test-token')
+      assert.strictEqual(init.body.get('model'), 'PaddleOCR-VL-1.8', 'the saved retired model must use 1.8')
+      const settings = JSON.parse(init.body.get('optionalPayload'))
+      assert.strictEqual(settings.useLayoutDetection, true)
+      assert.strictEqual(settings.useDocUnwarping, false)
+      assert.strictEqual(settings.layoutMergeBboxesMode, 'large')
+      assert.strictEqual(settings.returnLayoutPolygonPoints, undefined)
+      if (pdf) {
+        assert.ok(!settings.markdownIgnoreLabels.includes('footnote'), 'OCR text must retain source footnotes')
+        assert.strictEqual((await readUploadedPdf(init.body)).pageCount, 1)
+      } else {
+        assert.strictEqual(file.name, 'page.png')
+        assert.strictEqual(file.type, 'image/png')
+        assert.deepStrictEqual(Buffer.from(await file.arrayBuffer()), png)
+      }
+      uploads.push(jobId)
+      return Response.json({ code: 0, data: { jobId } })
+    }
+    if (url === `${endpoint}/image` || url === `${endpoint}/pdf`) {
+      assert.strictEqual(init.headers.Authorization, 'Bearer test-token')
+      const jobId = url.split('/').at(-1)
+      if (jobId === 'image' && imagePolls++ === 0) return Response.json({ code: 12002 }, { status: 429 })
+      return Response.json({ code: 0, data: { state: 'done', resultUrl: { jsonUrl: `mock://result/${jobId}` } } })
+    }
+    if (url === 'mock://result/image' || url === 'mock://result/pdf') {
+      assert.strictEqual(init.headers, undefined, 'the result download must not receive a provider token')
+      if (url.endsWith('/image') && imageDownloads++ === 0) return new Response(null, { status: 503 })
+      return new Response(`${JSON.stringify({ result: { layoutParsingResults: [{
+        prunedResult: { width: 200, height: 300, parsing_res_list: [{
+          block_label: 'table', block_order: 1, block_bbox: [[10, 20], [70, 20], [70, 60], [10, 60]],
+          block_content: '<table><tr><td>&#x6587;</td><td>&#x110000;</td></tr></table>',
+        }] },
+        markdown: { text: 'Paddle 1.8 fixture' },
+      }] } })}\n`, { headers: { 'Content-Type': 'application/jsonl' } })
+    }
+    throw new Error(`unexpected fetch: ${url}`)
+  }
+
+  const image = await ocr.recognizeTraditional(`data:image/png;base64,${png.toString('base64')}`)
+  const [pdf] = await ocr.recognizePdfAsync(pdfPath, undefined, { ocrOptions: { profile: 'guji_print_vertical' } })
+  assert.deepStrictEqual(uploads, ['image', 'pdf'], 'rate limits and temporarily unavailable result files must keep the accepted job')
+  for (const result of [image, pdf]) {
+    assert.strictEqual(result.page_width, 200)
+    assert.strictEqual(result.page_height, 300)
+    assert.deepStrictEqual(result.layout_result[0].location, { left: 10, top: 20, width: 60, height: 40 })
+    assert.deepStrictEqual(result.layout_result[0].table_rows, [['文', '&#x110000;']])
+  }
+  console.log('PaddleOCR-VL-1.8 PDF and image API contract passed')
+}
+
 async function run() {
   const pdfPath = join(tempRoot, 'source.pdf')
   const largePdfPath = join(tempRoot, 'large-source.pdf')
   const failoverPdfPath = join(tempRoot, 'failover-source.pdf')
+  const paddle18PdfPath = join(tempRoot, 'paddle-18-source.pdf')
   await createTestPdf(pdfPath)
   await createTestPdf(largePdfPath, 1001)
   await createTestPdf(failoverPdfPath, 205)
+  await createTestPdf(paddle18PdfPath, 1)
   await buildBundle()
   const { ocr } = require(bundlePath)
+  await runPaddle18Scenario(ocr, paddle18PdfPath)
   await runResumeScenario(ocr, pdfPath)
   await runRegressingProgressScenario(ocr, pdfPath)
   await runSlowTailReuseScenario(ocr, pdfPath)

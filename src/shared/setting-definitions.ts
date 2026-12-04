@@ -1,11 +1,15 @@
 import type { SettingDefinition } from './types'
+import { normalizeAppUpdateRoute } from './app-update-routes'
+import { DEFAULT_PADDLE_OCR_MODEL, resolvePaddleOcrModel } from './paddle-ocr-models'
 
 const definitions: Record<string, SettingDefinition> = {
   llm_api_key: { key: 'llm_api_key', type: 'secret', sensitivity: 'protected', rendererVisible: false },
   paddleocr_api_key: { key: 'paddleocr_api_key', type: 'secret', sensitivity: 'protected', rendererVisible: false },
   vision_ocr_api_key: { key: 'vision_ocr_api_key', type: 'secret', sensitivity: 'protected', rendererVisible: false },
   theme: { key: 'theme', type: 'string', sensitivity: 'public', rendererVisible: true, defaultValue: 'light' },
+  app_update_route: { key: 'app_update_route', type: 'string', sensitivity: 'public', rendererVisible: true, defaultValue: 'auto' },
   batch_size: { key: 'batch_size', type: 'integer', sensitivity: 'public', rendererVisible: true, defaultValue: '5', min: 1, max: 100 },
+  ocr_async_model: { key: 'ocr_async_model', type: 'string', sensitivity: 'public', rendererVisible: true, defaultValue: DEFAULT_PADDLE_OCR_MODEL },
   ocr_async_pdf_chunk_concurrency: { key: 'ocr_async_pdf_chunk_concurrency', type: 'integer', sensitivity: 'public', rendererVisible: true, defaultValue: '2', min: 1, max: 8 },
   ocr_heavy_pdf_document_concurrency: { key: 'ocr_heavy_pdf_document_concurrency', type: 'integer', sensitivity: 'public', rendererVisible: true, defaultValue: '2', min: 1, max: 20 },
   /**
@@ -45,6 +49,8 @@ export function validateSettingValue(key: string, value: unknown): { key: string
   const definition = getSettingDefinition(normalizedKey)
   const known = Object.prototype.hasOwnProperty.call(definitions, normalizedKey)
   const raw = String(value ?? '')
+  if (normalizedKey === 'ocr_async_model') return { key: normalizedKey, value: resolvePaddleOcrModel(raw), known }
+  if (normalizedKey === 'app_update_route') return { key: normalizedKey, value: normalizeAppUpdateRoute(raw), known }
   if (definition.type === 'boolean') {
     const normalized = raw.trim().toLowerCase()
     if (normalized !== 'true' && normalized !== 'false') throw new Error('setting_value_invalid_boolean')

@@ -8,6 +8,7 @@ import {
   Empty,
   Input,
   Modal,
+  Pagination,
   Popover,
   Select,
   Space,
@@ -33,7 +34,7 @@ import {
   TagOutlined,
 } from '@ant-design/icons'
 import type { AiChatSession, AiChatTurn, AiQuestionResponse, AiResearchDataset, AiResearchEvidencePack, AiResearchPlan, AiResearchRecord, AiResearchRetrievalStats, AiResearchTask, AiResearchTaskStep, AiStreamEvent, AiSynthesisResult, AiSynthesisTemplate, AiTaskType, LibraryAiScope, LibraryAiScopePreview, LibraryAiTab, OpenDocumentTarget, ResearchProject, SearchHit, SearchHitLocator } from '@shared/types'
-import type { EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource } from '@shared/types'
+import type { EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource, LibraryAiScopeDocumentPage } from '@shared/types'
 import AiMarkdown, { sourceToTarget } from './AiMarkdown'
 import LlmProfileSelector from './LlmProfileSelector'
 import { getErrorMessage } from '@shared/errors'
@@ -41,6 +42,7 @@ import { resolveDocumentCitation } from '../utils/citations'
 
 const { Paragraph, Text } = Typography
 const { TextArea } = Input
+const AI_SCOPE_LIST_PAGE_SIZE = 50
 
 type AiPanelMode = 'document' | 'library'
 type DocumentTaskType = Extract<AiTaskType, 'summary' | 'keywords' | 'qa'>
@@ -443,11 +445,13 @@ export default function AiPanel({
   const [summaryLength, setSummaryLength] = useState('200字左右')
   const [scope, setScope] = useState<LibraryAiScope>(normalizeScope(initialScope))
   const [scopeLabelOverride, setScopeLabelOverride] = useState(initialScopeLabel || '')
-  const [scopePreview, setScopePreview] = useState<LibraryAiScopePreview | null>(null)
+  const [scopePreviewResult, setScopePreviewResult] = useState<{ scope: LibraryAiScope; preview?: LibraryAiScopePreview; error?: string }>()
+  const scopePreview = scopePreviewResult?.scope === scope ? scopePreviewResult.preview : undefined
+  const scopePreviewError = scopePreviewResult?.scope === scope ? scopePreviewResult.error : undefined
   const [scopeListOpen, setScopeListOpen] = useState(false)
   const [scopePopoverOpen, setScopePopoverOpen] = useState(false)
-  const [scopeListLoading, setScopeListLoading] = useState(false)
-  const [scopeListDocuments, setScopeListDocuments] = useState<Array<{ id: string; title: string }>>([])
+  const [scopeListPage, setScopeListPage] = useState(1)
+  const [scopeListResult, setScopeListResult] = useState<{ scope: LibraryAiScope; page: number; data?: LibraryAiScopeDocumentPage; error?: string }>()
   const [tagOptions, setTagOptions] = useState<Array<{ value: string; label: string }>>([])
   const [folderOptions, setFolderOptions] = useState<Array<{ value: string; label: string }>>([])
   const [documentOptions, setDocumentOptions] = useState<Array<{ value: string; label: string }>>([])
@@ -618,19 +622,29 @@ export default function AiPanel({
 
   useEffect(() => {
     if (mode !== 'library') return
-
-    const loadPreview = async () => {
-      try {
-        const preview = await window.api.previewAiScope(scope)
-        setScopePreview(preview)
-      } catch (error) {
-        console.error(error)
-        setScopePreview(null)
-      }
-    }
-
-    void loadPreview()
+    let active = true
+    void window.api.previewAiScope(scope).then((preview) => {
+      if (active) setScopePreviewResult({ scope, preview })
+    }).catch((error: unknown) => {
+      if (active) setScopePreviewResult({ scope, error: getErrorMessage(error, '读取文献范围失败') })
+    })
+    return () => { active = false }
   }, [mode, scope])
+
+  useEffect(() => {
+    if (!scopeListOpen) return
+    let active = true
+    const start = (scopeListPage - 1) * AI_SCOPE_LIST_PAGE_SIZE
+    void window.api.getAiScopeDocumentsPage(scope, start, AI_SCOPE_LIST_PAGE_SIZE).then((data) => {
+      if (!active) return
+      const lastPage = Math.max(1, Math.ceil(data.total / AI_SCOPE_LIST_PAGE_SIZE))
+      if (scopeListPage > lastPage) setScopeListPage(lastPage)
+      else setScopeListResult({ scope, page: scopeListPage, data })
+    }).catch((error: unknown) => {
+      if (active) setScopeListResult({ scope, page: scopeListPage, error: getErrorMessage(error, '加载文献列表失败') })
+    })
+    return () => { active = false }
+  }, [scope, scopeListOpen, scopeListPage])
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -978,50 +992,11 @@ export default function AiPanel({
     return uniqueStringIds(docs.map((item) => item.id))
   }
 
-  const loadScopeListDocuments = async (): Promise<Array<{ id: string; title: string }>> => {
-    if (scope.type === 'documents') {
-      const previewById = new Map((scopePreview?.documents || []).map((item) => [item.id, item.title]))
-      const optionById = new Map(documentOptions.map((item) => [item.value, item.label]))
-      const docs = scope.docIds.map((id) => ({
-        id,
-        title: optionById.get(id) || previewById.get(id) || '未命名文献',
-      }))
-      if (docs.length > 0) return docs
-      return []
-    }
-
-    if (scope.type === 'tags') {
-      if (scope.tagIds.length === 0) return []
-      const docs = await window.api.listDocuments({ tagIds: scope.tagIds, limit: 1000 })
-      return docs.map((item) => ({ id: item.id, title: item.title || '未命名文献' }))
-    }
-
-    if (scope.type === 'folders') {
-      if (scope.folderIds.length === 0) return []
-      const groups = await Promise.all(scope.folderIds.map((folderId) => window.api.listDocuments({ folderId, limit: 1000 })))
-      const byId = new Map<string, { id: string; title: string }>()
-      groups.flat().forEach((item) => {
-        if (item.id && !byId.has(item.id)) byId.set(item.id, { id: item.id, title: item.title || '未命名文献' })
-      })
-      return [...byId.values()]
-    }
-
-    const docs = await window.api.listDocuments({ limit: 1000 })
-    return docs.map((item) => ({ id: item.id, title: item.title || '未命名文献' }))
-  }
-
-  const openScopeList = async () => {
+  const openScopeList = () => {
     setScopePopoverOpen(false)
+    setScopeListPage(1)
+    setScopeListResult(undefined)
     setScopeListOpen(true)
-    setScopeListLoading(true)
-    try {
-      setScopeListDocuments(await loadScopeListDocuments())
-    } catch (error: unknown) {
-      console.error(error)
-      message.error(getErrorMessage(error, '加载文献列表失败'))
-    } finally {
-      setScopeListLoading(false)
-    }
   }
 
   const runScopeAnalysis = async () => {
@@ -1782,7 +1757,9 @@ export default function AiPanel({
   const shouldSuggestNewSession = activeTurnCount >= 20
   const scopePreviewSummary = scopePreview
     ? `${scopePreview.count} 篇文献，${scopePreview.ocrReadyCount} 篇已有可用文本`
-    : '正在读取范围'
+    : scopePreviewError || '正在读取范围'
+  const currentScopeList = scopeListResult?.scope === scope && scopeListResult.page === scopeListPage ? scopeListResult : undefined
+  const scopeListTotal = (scopeListResult?.scope === scope ? scopeListResult.data?.total : undefined) ?? scopePreview?.count ?? 0
   const scopePreviewContent = (
     <div className="ai-scope-popover" onWheel={(event) => event.stopPropagation()}>
       <div className="ai-scope-popover-header">
@@ -1802,12 +1779,12 @@ export default function AiPanel({
               已预览前 {scopePreview.documents.length} 篇，还有 {scopePreview.count - scopePreview.documents.length} 篇可在完整列表查看。
             </div>
           ) : null}
-          <Button block size="small" style={{ marginTop: 8 }} onClick={() => void openScopeList()}>
+          <Button block size="small" style={{ marginTop: 8 }} onClick={openScopeList}>
             展开完整列表
           </Button>
         </div>
       ) : (
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={scopePreview ? '当前范围内暂无文献' : '正在读取文献范围'} />
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={scopePreview ? '当前范围内暂无文献' : scopePreviewSummary} />
       )}
     </div>
   )
@@ -2213,20 +2190,21 @@ export default function AiPanel({
       >
         <div className="ai-scope-modal-summary">
           {scopePreviewSummary}
-          {scopeListDocuments.length > 0 ? `，当前列表显示 ${scopeListDocuments.length} 篇` : ''}
         </div>
         <div className="ai-scope-modal-list">
-          <Spin spinning={scopeListLoading}>
-          {scopeListDocuments.length ? scopeListDocuments.map((item, index) => (
+          <Spin spinning={scopeListOpen && !currentScopeList}>
+          {currentScopeList?.error ? <Alert type="error" showIcon message={currentScopeList.error} /> : currentScopeList?.data?.documents.length ? currentScopeList.data.documents.map((item, index) => (
             <div className="ai-scope-popover-item" key={item.id}>
-              <span>{index + 1}</span>
+              <span>{(scopeListPage - 1) * AI_SCOPE_LIST_PAGE_SIZE + index + 1}</span>
               <Text title={item.title}>{item.title || '未命名文献'}</Text>
             </div>
           )) : (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前范围内暂无文献" />
+            currentScopeList ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前范围内暂无文献" /> : <div style={{ minHeight: 80 }} />
           )}
           </Spin>
         </div>
+        {scopeListTotal > AI_SCOPE_LIST_PAGE_SIZE && <Pagination size="small" current={scopeListPage} total={scopeListTotal}
+          pageSize={AI_SCOPE_LIST_PAGE_SIZE} showSizeChanger={false} onChange={setScopeListPage} />}
       </Modal>
     </div>
   )

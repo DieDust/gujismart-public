@@ -25,7 +25,8 @@ function find(tree, predicate) {
 }
 function functions(tree, names, context) {
   const code = names.map((name) => find(tree, (node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(tree)).join('\n')
-  return vm.runInNewContext(ts.transpileModule(`${code}\nmodule.exports = { ${names.join(',')} }`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { module: { exports: {} }, ...context })
+  const module = { exports: {} }
+  return vm.runInNewContext(ts.transpileModule(`${code}\nmodule.exports = { ${names.join(',')} }`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { module, exports: module.exports, ...context })
 }
 async function check(name, run) {
   try { await run(); console.log(`PASS ${name}`) } catch (error) { failures.push(name); console.error(`FAIL ${name}: ${error.message}`) }
@@ -51,18 +52,45 @@ async function run() {
   const invalidPath = path.join(temp, 'invalid.pdf')
   fs.writeFileSync(invalidPath, 'not a PDF')
   await check('reading export still rejects invalid files', () => assert.throws(() => validators.validateRenderedExport('reading-pdf', invalidPath), /PDF/))
-  await check('settings and onboarding preserve all supported model selections', () => {
+  const defaultPaddleModel = 'PaddleOCR-VL-1.8'
+  const modelContext = { DEFAULT_PADDLE_OCR_MODEL: defaultPaddleModel }
+  await check('settings preserve supported models and resolve the retired VL models to 1.8', () => {
     const settingsTree = source('src/renderer/src/views/SettingsView.tsx')
     const value = find(settingsTree, (node) => ts.isPropertyAssignment(node) && node.name.getText(settingsTree) === 'ocr_async_model').initializer.getText(settingsTree)
     const onboardingTree = source('src/renderer/src/components/OnboardingWizard.tsx')
     const onboardingValue = find(onboardingTree, (node) => ts.isCallExpression(node) && node.expression.getText(onboardingTree) === 'setPaddleModel').arguments[0].getText(onboardingTree)
-    const { normalizeAsyncOcrModel } = functions(source('src/main/ocr.ts'), ['normalizeAsyncOcrModel'], { DEFAULT_ASYNC_OCR_MODEL: 'PaddleOCR-VL-1.6' })
-    for (const model of ['PaddleOCR-VL', 'PaddleOCR-VL-1.5', 'PaddleOCR-VL-1.6', 'PP-StructureV3']) {
-      assert.equal(vm.runInNewContext(value, { settings: { ocr_async_model: model } }), model)
-      assert.equal(vm.runInNewContext(onboardingValue, { nextSettings: { ocr_async_model: model } }), model)
-      assert.equal(normalizeAsyncOcrModel(model), model)
+    const { resolvePaddleOcrModel } = functions(source('src/shared/paddle-ocr-models.ts'), ['getSupportedPaddleOcrModel', 'resolvePaddleOcrModel'], modelContext)
+    let savedModel
+    const { getRendererSettingsSnapshot } = functions(source('src/main/ipc/settings.ts'), ['getRendererSettingsSnapshot'], {
+      getPublicSettingsMap: () => ({ ocr_async_model: savedModel }), resolvePaddleOcrModel,
+    })
+    for (const [input, expected] of [
+      [undefined, defaultPaddleModel], ['', defaultPaddleModel], ['PaddleOCR-VL', defaultPaddleModel],
+      [' paddleocr-vl-1.5 ', defaultPaddleModel], [defaultPaddleModel, defaultPaddleModel],
+      ['PaddleOCR-VL-1.6', 'PaddleOCR-VL-1.6'], ['PP-StructureV3', 'PP-StructureV3'],
+    ]) {
+      savedModel = input
+      const settings = getRendererSettingsSnapshot()
+      assert.equal(vm.runInNewContext(value, { ...modelContext, settings }), expected)
+      assert.equal(vm.runInNewContext(onboardingValue, { ...modelContext, nextSettings: settings }), expected)
+      assert.equal(resolvePaddleOcrModel(input), expected)
     }
-    assert.equal(normalizeAsyncOcrModel(''), 'PaddleOCR-VL-1.6')
+  })
+  await check('model discovery includes 1.8 when the provider page also lists retired versions', async () => {
+    const { getSupportedPaddleOcrModel } = functions(source('src/shared/paddle-ocr-models.ts'), ['getSupportedPaddleOcrModel'], modelContext)
+    const { fetchPaddleOcrModels } = functions(source('src/main/ipc/settings.ts'), [
+      'getPaddleOcrModelSortKey', 'comparePaddleOcrModelsNewestFirst', 'fetchPaddleOcrModels',
+    ], {
+      AbortController, setTimeout, clearTimeout, getSupportedPaddleOcrModel,
+      BUILT_IN_PADDLE_OCR_MODELS: [defaultPaddleModel, 'PaddleOCR-VL-1.6', 'PP-StructureV3'],
+      PADDLE_OCR_MODEL_DOCS_URL: 'https://ai.baidu.com/ai-doc/AISTUDIO/fml7mozw5',
+      fetch: async (_url, options) => {
+        assert.equal(options.headers, undefined, 'reading the public catalog needs no token')
+        return new Response('<p>PaddleOCR-VL-1.5 PaddleOCR-VL PP-StructureV3 PP-StructureV4 PaddleOCR-VL-1.6 PaddleOCR-VL-1.8</p>')
+      },
+      isAbortError: () => false,
+    })
+    assert.deepEqual(Array.from(await fetchPaddleOcrModels()), [defaultPaddleModel, 'PaddleOCR-VL-1.6', 'PP-StructureV4', 'PP-StructureV3'])
   })
   await check('export waits for assets without waiting again for the completed load event', async () => {
     const timers = []
@@ -86,10 +114,10 @@ async function run() {
     await check(`async ${state} distinguishes acknowledged queue from stalled processing`, async () => {
       let now = 0
       let polls = 0
-      const { waitForAsyncPdfResult } = functions(source('src/main/ocr.ts'), ['waitForAsyncPdfResult'], {
+      const { waitForAsyncOcrResult } = functions(source('src/main/ocr.ts'), ['waitForAsyncOcrResult'], {
         Date: { now: () => now },
         throwIfAborted: () => {},
-        queryAsyncPdfJob: async () => {
+        queryAsyncOcrJob: async () => {
           polls += 1
           now += 11 * 60 * 1000
           return polls < 3 ? { state } : { state: 'done', jsonUrl: 'mock://result' }
@@ -102,7 +130,7 @@ async function run() {
         ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS: 3 * 60 * 1000,
         ASYNC_JOB_STALLED_PREFIX: '[async_job_stalled]',
       })
-      const result = waitForAsyncPdfResult('fixture-job', { id: 'fixture', token: 'fixture' })
+      const result = waitForAsyncOcrResult('fixture-job', { id: 'fixture', token: 'fixture' })
       if (state === 'processing') {
         await assert.rejects(result, /async_job_stalled/)
         assert.equal(polls, 2)
@@ -114,12 +142,14 @@ async function run() {
   }
   await check('vertical historical PDFs retain enclosing text regions without changing general documents', () => {
     const { getAsyncPdfOptionalPayload } = functions(source('src/main/ocr.ts'), ['getAsyncPdfOptionalPayload'], {})
-    for (const model of ['PaddleOCR-VL', 'PaddleOCR-VL-1.5', 'PaddleOCR-VL-1.6']) {
+    for (const model of ['PaddleOCR-VL-1.6', defaultPaddleModel]) {
       assert.equal(getAsyncPdfOptionalPayload({ profile: 'guji_print_vertical' }, model).layoutMergeBboxesMode, 'large')
       assert.equal(getAsyncPdfOptionalPayload({ profile: 'general' }, model).layoutMergeBboxesMode, 'small')
       assert.equal(getAsyncPdfOptionalPayload(undefined, model).layoutMergeBboxesMode, 'small')
       assert.equal(getAsyncPdfOptionalPayload({ profile: 'guji_print_vertical' }, model).useDocUnwarping, false)
     }
+    assert.equal(getAsyncPdfOptionalPayload(undefined, defaultPaddleModel).returnLayoutPolygonPoints, undefined)
+    assert.equal(getAsyncPdfOptionalPayload(undefined, 'PaddleOCR-VL-1.6').returnLayoutPolygonPoints, true)
     assert.equal(getAsyncPdfOptionalPayload({ profile: 'guji_print_vertical' }, 'PP-StructureV3').layoutMergeBboxesMode, 'small')
     assert.equal(getAsyncPdfOptionalPayload({ profile: 'guji_print_vertical' }, 'unsupported'), undefined)
   })

@@ -83,6 +83,11 @@ function normalizeManualReadingOrder(data: TextEditorOcrBlock[]): TextEditorOcrB
   return data.map((box, index) => ({ ...box, manual_reading_order: index }))
 }
 
+function getProofreadingBlockText(block: TextEditorOcrBlock | undefined): string {
+  if (block?.segmentation_source === 'manual' && typeof block.words === 'string') return block.words
+  return getRawOcrBlockText(block) || block?.words || ''
+}
+
 function moveLayoutBlock(data: TextEditorOcrBlock[], sourceIndex: number, targetIndex: number): TextEditorOcrBlock[] {
   const nextData = [...data]
   const [source] = nextData.splice(sourceIndex, 1)
@@ -177,10 +182,7 @@ export default function TextEditor({
     initializedPage.current = pageId
     if (samePage && saveEchoToken === editorSession.current) return
     if (hasLayout) {
-      const nextLayout = layoutResult.map((box) => {
-        const rawWords = getRawOcrBlockText(box)
-        return { ...box, raw_words: box?.raw_words || rawWords, words: rawWords || getOcrBlockText(box) }
-      })
+      const nextLayout = layoutResult.map((box) => ({ ...box }))
       setLayoutData(nextLayout)
       setOriginalLayout(nextLayout.map((box) => ({ ...box })))
       setHistory([nextLayout.map((box) => ({ ...box }))])
@@ -303,7 +305,7 @@ export default function TextEditor({
       return
     }
     const target = layoutData[index]
-    const preview = (getRawOcrBlockText(target) || getOcrBlockText(target) || '').replace(/\s+/g, ' ').trim().slice(0, 48)
+    const preview = getProofreadingBlockText(target).replace(/\s+/g, ' ').trim().slice(0, 48)
     Modal.confirm({
       title: '删除此文本块？',
       content: preview
@@ -488,7 +490,7 @@ export default function TextEditor({
               const label = box.label || 'text'
               const labelName = LABEL_NAMES[label] || label
               const labelColor = LABEL_COLORS[label] || '#1890ff'
-              const content = getRawOcrBlockText(box) || box.words || ''
+              const content = getProofreadingBlockText(box)
               const draggingIndex = dragPreview?.sourceIndex ?? -1
               const isDraggingThis = draggingIndex === index
               const isDragging = draggingIndex >= 0
@@ -658,7 +660,21 @@ export default function TextEditor({
                     {isEditingThis ? (
                       <Input.TextArea
                         value={editValue}
+                        autoFocus
+                        aria-label="编辑文字"
                         onChange={(event) => setEditValue(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.nativeEvent.isComposing) return
+                          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            handleSaveRegion(index)
+                          } else if (event.key === 'Escape') {
+                            event.stopPropagation()
+                            setEditingIndex(-1)
+                            setEditValue('')
+                          }
+                        }}
                         autoSize={{ minRows: 2, maxRows: 10 }}
                         style={{ fontFamily: "'Noto Serif SC', serif", fontSize: 15, lineHeight: 1.8 }}
                         onClick={(event) => event.stopPropagation()}
@@ -706,7 +722,7 @@ export default function TextEditor({
           const previewLabel = String(previewBox?.label || 'text')
           const previewLabelName = LABEL_NAMES[previewLabel] || previewLabel
           const previewLabelColor = LABEL_COLORS[previewLabel] || '#1890ff'
-          const previewContent = getRawOcrBlockText(previewBox) || previewBox?.words || ''
+          const previewContent = getProofreadingBlockText(previewBox)
           return (
             <div
               aria-hidden="true"

@@ -25,8 +25,10 @@ async function run() {
     }
     const model = page.locator('input[id="ocr_async_model"]:visible')
     await openOcrSettings()
-    assert.equal(await model.inputValue(), 'PaddleOCR-VL')
-    for (const value of ['PaddleOCR-VL-1.5', 'PP-StructureV3', 'PaddleOCR-VL']) {
+    assert.equal(await model.inputValue(), 'PaddleOCR-VL-1.8')
+    await model.click()
+    await page.getByRole('option', { name: 'PaddleOCR-VL-1.8', exact: true }).waitFor({ state: 'attached' })
+    for (const value of ['PaddleOCR-VL-1.6', 'PP-StructureV3', 'PaddleOCR-VL-1.8']) {
       await model.fill(value)
       await model.press('Tab')
       await page.getByRole('button', { name: /保存设置/ }).click()

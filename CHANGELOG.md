@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## 1.2.37 - 2026-12-04
+
+### 中文
+
+- 正式发布 Windows x64 安装版 `GujiSmart-1.2.37-Setup-x64.exe` 和便携版 `GujiSmart-1.2.37-Portable-x64.exe`。
+- 默认使用 PaddleOCR-VL-1.8。旧的 PaddleOCR-VL 和 1.5 选项会在下次识别时切换到 1.8。PDF 识别保留脚注，单页和选区也走新的异步接口。
+- 减少重复的 PDF 页面渲染。二次校对会加载已保存的文字，支持 `Ctrl+S` 保存。文件夹预览和 AI 资料清单按需加载。
+- 在「设置 → 关于」可选择更新线路。自动线路会依次尝试 GitHub 和两个代理，用户可从浏览器下载新版安装包。
+- 更新桌面运行时和依赖，纳入上游安全修复。
+- 升级沿用现有数据目录。安装版使用原安装目录，便携版将新程序放在原 `data` 目录旁。升级前请备份文库。程序包未签名，Windows 可能提示未知发布者。
+
+### English
+
+- The Windows x64 release includes `GujiSmart-1.2.37-Setup-x64.exe` and `GujiSmart-1.2.37-Portable-x64.exe`.
+- Use PaddleOCR-VL-1.8 by default. Saved PaddleOCR-VL and 1.5 selections move to 1.8 at the next recognition. PDF OCR retains footnotes, and page and region recognition use the new asynchronous API.
+- Reduce duplicate PDF rendering. Reopening the proofreader loads saved edits and supports `Ctrl+S`. Folder previews and AI source lists load on demand.
+- Choose an update route in Settings → About. Automatic selection tries GitHub and two proxies in order, and package downloads open in the browser.
+- Update the desktop runtime and dependencies with upstream security fixes.
+- Keep the existing data directory during upgrades. Install over the original installation, or put the new portable executable next to the existing `data` directory. Back up the library first. The builds are unsigned, so Windows may display an unknown-publisher notice.
+
 ## 1.2.36 - 2026-11-23
 
 ### 中文
