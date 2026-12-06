@@ -1,6 +1,6 @@
 # GujiSmart MCP（AI 工具连接）
 
-让 **Trae、Cursor、Claude 桌面版、Codex** 等本机 AI 工具只读访问你的文献库。
+让 **Trae、Cursor、Claude 桌面版、Codex** 等本机 AI 工具检索文献、读取正文和提交待审核的整理建议。
 **普通用户不必会敲命令、不必知道盘符。**
 
 ## 给电脑小白（推荐）
@@ -36,7 +36,8 @@ Codex **不能**在无配置时自己发现本机软件（安全设计）。可�
 
 ## 安全
 
-- **只读**：可检索、看元数据、读页文；**不能**删除文献、改设置、读 API Key。
+- 读取范围是当前文献项目。书目、正文和已保存摘录可用于查资料或写作。
+- 整理建议单独保存。用户在「文献整理 → 待审核」查看并选择应用的文献。
 - 默认关闭；你主动打开开关后才可用。
 - 可随时 **关闭开关** 或 **更换连接令牌**（换令牌后需在客户端重新写入/粘贴配置）。
 
@@ -59,15 +60,34 @@ npm run mcp -- --data-dir "<你的数据目录>" --mcp-token "<令牌>"
 | `vector_search` | **语义/向量** 检索（需用户在软件内建过向量索引；主题描述优于整词匹配；可用 `docId` 限定单篇文献走索引快速路径） |
 | `vector_index_stats` | 向量索引状态（模型、段数、排队，不含密钥） |
 | `list_documents` | 文献列表（精简元数据，无本地路径） |
-| `get_document` | 元数据（含白名单书目字段 `metadata`、标签的 `isMetadata` 标记）；默认不含逐页清单，`includePages:true` 才展开 |
+| `get_document` | 元数据、当前归档文件名和标签。用 `includePages:true` 获取页清单 |
 | `get_document_toc` | 文献目录（章节标题 + 页码），配合 `get_page_text` 按章阅读 |
 | `get_page_text` | 页正文（默认不含 content hash） |
 | `resolve_evidence` | 出处解析（需 full locator；日常阅读优先 `get_page_text`） |
 | `list_excerpts` | 用户在软件里保存的**摘录/笔记**（可按 `docId` 或关键词过滤，只读） |
 | `list_folders` / `list_tags` | 文件夹与标签 |
+| `list_library_organization_context` | 当前项目的完整层级文件夹名称和常用标签，使用 `nextOffset` 继续读取 |
+| `submit_library_organization` | 每份最多提交 30 篇文献的标题、文件名、文件夹和标签建议，供桌面端审核 |
 | `library_stats` | 统计 |
 
 默认返回刻意压短，避免把 `sourceHash` / `contentVersion` / `sourceRanges` 等机读字段灌进 AI 上下文；桌面端界面检索不受影响。
+
+### 查资料、起草和整理
+
+1. 用 `library_search` 找资料，再用 `get_page_text` 核对要引用的页。写作时随观点保留文献标题与页码。
+2. 整理时先读取现有文件夹和标签。示例参数将一篇文献加入「史料 / 清代」，并添加「书院」标签。
+
+```json
+{
+  "fields": ["folder", "tags"],
+  "folderMode": "add",
+  "changes": [
+    { "docId": "<文献 ID>", "folderPath": ["史料", "清代"], "tags": ["书院"] }
+  ]
+}
+```
+
+`folderMode` 设为 `move` 时，会替换这篇文献在当前项目的原文件夹归属。应用前可在桌面端核对本次拟改的各项内容。
 
 ### 向量索引（软件内）
 

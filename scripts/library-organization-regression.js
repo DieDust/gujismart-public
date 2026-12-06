@@ -1,0 +1,478 @@
+const assert = require('node:assert/strict')
+const { spawn } = require('node:child_process')
+const { createHash } = require('node:crypto')
+const { createServer } = require('node:http')
+const { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const { basename, dirname, join, resolve } = require('node:path')
+const { createInterface } = require('node:readline')
+const { backup, DatabaseSync } = require('node:sqlite')
+const { _electron: electron } = require('playwright')
+const electronPath = require('electron')
+
+const REPO = resolve(__dirname, '..')
+const QUERY = '地方书院乙本'
+const SNAPSHOT = process.env.GUJISMART_ORGANIZER_TEST_SNAPSHOT
+
+function librarySnapshot(data) {
+  const db = new DatabaseSync(join(data, 'db', 'gujismart.db'), { readOnly: true })
+  try {
+    const docs = db.prepare('SELECT id, file_path, page_count FROM documents ORDER BY id').all()
+    const pages = db.prepare('SELECT id, doc_id, page_num, proof_status, proofed_text, proofed_text_ref FROM pages ORDER BY id').all()
+    const proofs = pages.filter((page) => page.proofed_text || page.proofed_text_ref)
+    return {
+      docs, pages, proofs,
+      hash: createHash('sha256').update(JSON.stringify({ docs, pages })).digest('hex'),
+    }
+  } finally {
+    db.close()
+  }
+}
+
+function launchMcp(dataDir, token) {
+  const proc = spawn(electronPath, [join(REPO, 'out', 'mcp', 'mcp-host.cjs'), '--data-dir', dataDir, '--mcp-token', token], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', GUJISMART_MCP_DEV: '0' }, windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  proc.stderr.resume()
+  const pending = new Map()
+  let count = 0
+  createInterface({ input: proc.stdout }).on('line', (line) => {
+    try {
+      const response = JSON.parse(line)
+      pending.get(response.id)?.(response)
+    } catch {
+      // Some hosts print a startup line before the protocol is ready.
+    }
+  })
+  return {
+    request(method, params) {
+      const id = ++count
+      return new Promise((done, fail) => {
+        const timeout = setTimeout(() => {
+          pending.delete(id)
+          fail(new Error('MCP timed out for ' + method))
+        }, 12000)
+        pending.set(id, (response) => {
+          clearTimeout(timeout)
+          pending.delete(id)
+          if (response.error) fail(new Error(response.error.message))
+          else done(response.result)
+        })
+        proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      })
+    },
+    close() {
+      if (proc.exitCode !== null) return Promise.resolve()
+      const closed = new Promise((done) => proc.once('exit', done))
+      proc.stdin.end()
+      const guard = setTimeout(() => proc.kill(), 3000)
+      return closed.finally(() => clearTimeout(guard))
+    },
+  }
+}
+
+async function importTree(app, window, source, projectId) {
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+  }, source)
+  return window.evaluate(async (projectId) => {
+    const selection = await window.api.selectImportSources()
+    if (!selection.ok) throw new Error(selection.error.message)
+    const { selectionId } = selection.value
+    const results = []
+    let cursor = null
+    try {
+      do {
+        const next = await window.api.readImportSelectionBatch(selectionId, cursor, 1)
+        if (!next.ok) throw new Error(next.error.message)
+        const ids = next.value.items.map(({ grantId }) => grantId)
+        const folderAssignments = await window.api.resolveImportFolderPlacements(selectionId, ids, { includeDirectories: true, libraryProjectId: projectId })
+        if (ids.length) {
+          const imported = await window.api.importDocuments(ids, { libraryProjectId: projectId, folderAssignments })
+          for (const [index, result] of imported.entries()) {
+            if (!result.success) throw new Error(result.error)
+            const storedPath = result.storedPath || (await window.api.getDocument(result.id)).file_path
+            results.push({ id: result.id, path: next.value.items[index].relativeDisplayPath, storedPath })
+          }
+        }
+        cursor = next.value.nextCursor
+      } while (cursor)
+    } finally {
+      await window.api.releaseImportSelection(selectionId)
+    }
+    return results
+  }, projectId)
+}
+
+async function diskFolder(app, window, folderId) {
+  await window.evaluate((id) => window.api.openLibraryDiskFolder(id), folderId)
+  return app.evaluate(() => globalThis.lastOpenedTestFolder)
+}
+
+async function askStreamingDraft(window, docId) {
+  return window.evaluate(async ({ docId, query }) => {
+    const requestId = 'organizer-draft-' + Date.now()
+    let response
+    const unsubscribe = window.api.onAiStreamEvent((event) => {
+      if (event.requestId === requestId && event.type === 'done') response = event.payload
+    })
+    try {
+      await window.api.runScopedLibraryAiStream('依据“' + query + '”写两句研究背景，保留文献名和页码。', {
+        type: 'documents', docIds: [docId],
+      }, { intent: 'draft', requestId })
+      for (let attempt = 0; !response && attempt < 30; attempt++) await new Promise((done) => setTimeout(done, 50))
+      return response
+    } finally {
+      unsubscribe()
+    }
+  }, { docId, query: QUERY })
+}
+
+async function listenForAi() {
+  const calls = []
+  const server = createServer(async (request, response) => {
+    let raw = ''
+    for await (const part of request) raw += part
+    const payload = JSON.parse(raw)
+    const messages = payload.messages.map(({ content }) => content)
+    calls.push({ stream: payload.stream === true, messages })
+    if (payload.stream) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '书院设学讲授。' } }] }) + '\n\n')
+      response.end('data: ' + JSON.stringify({ choices: [{ delta: { content: '（《整理后的书院》，第 1 页）' } }] }))
+      return
+    }
+    const input = messages.join('\n')
+    const line = input.split('\n').find((line) => line.startsWith('文献数据：'))
+    const data = line ? JSON.parse(line.slice('文献数据：'.length)) : null
+    const answer = data
+      ? { changes: data.map(({ id }) => ({ docId: id, tags: ['典籍来源'] })) }
+      : { intent: '查找书院史料', keywords: [QUERY], expandedKeywords: [] }
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) }, finish_reason: 'stop' }] }))
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  return { server, calls, baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1' }
+}
+
+async function verifyOldLibrary(app, window, old) {
+  assert.ok(old.docs.length > 0 && old.proofs.length > 0)
+  const docWithProof = old.proofs[0]
+  const doc = old.docs.find(({ id }) => id === docWithProof.doc_id)
+  const result = await window.evaluate(async ({ docId, pageNum }) => {
+    const pages = await window.api.getDocumentPagesRange(docId, pageNum, pageNum)
+    const detail = await window.api.getDocument(docId)
+    return { file: detail?.file_path, page: pages[0], readableId: detail?.id }
+  }, { docId: doc.id, pageNum: docWithProof.page_num })
+  assert.equal(result.readableId, doc.id, 'the old document must open in the application')
+  assert.equal(result.page?.id, docWithProof.id)
+  assert.ok(result.page?.proofed_text?.trim(), 'the old saved proofreading must still open')
+  const localPdf = old.docs.find(({ file_path }) => file_path?.toLowerCase().endsWith('.pdf'))
+  assert.ok(localPdf, 'the old library must contain a real PDF')
+  const { folder } = await window.evaluate(async (id) => {
+    const folder = await window.api.createFolder({ name: '旧版文献磁盘验收' })
+    await window.api.addDocumentsToFolder([id], folder.id)
+    return { folder }
+  }, localPdf.id)
+  const original = await window.evaluate(async (id) => (await window.api.getDocument(id)).file_path, localPdf.id)
+  const originalHash = createHash('sha256').update(await readFile(original)).digest('hex')
+  const folderPath = await diskFolder(app, window, folder.id)
+  assert.ok((await readdir(folderPath)).includes(basename(original)))
+  await window.evaluate((id) => window.api.updateFolder(id, { name: '旧版文献验收改名' }), folder.id)
+  const renamed = await diskFolder(app, window, folder.id)
+  assert.equal(basename(renamed), '旧版文献验收改名')
+  assert.equal(createHash('sha256').update(await readFile(join(renamed, basename(original)))).digest('hex'), originalHash)
+  assert.equal(createHash('sha256').update(await readFile(original)).digest('hex'), originalHash)
+  console.log('Existing library: ' + old.docs.length + ' documents, ' + old.pages.length + ' pages, ' + old.proofs.length + ' saved proofs; original PDF and app proof read passed.')
+}
+
+async function verifyLiveOcr(app, window, root, projectId) {
+  const { createCanvas } = require('@napi-rs/canvas')
+  const { PDFDocument } = require('pdf-lib')
+  const source = join(root, '批量识别样本')
+  const images = join(source, '图像', '书院')
+  const books = join(source, '扫描文献', '书院')
+  await Promise.all([mkdir(images, { recursive: true }), mkdir(books, { recursive: true })])
+  const canvas = createCanvas(1000, 310)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#fff'
+  ctx.fillRect(0, 0, 1000, 310)
+  ctx.fillStyle = '#111'
+  ctx.font = '54px Arial'
+  ctx.fillText('Academy Archive', 55, 115)
+  ctx.font = '34px Arial'
+  ctx.fillText('Library folder and OCR regression sample', 55, 202)
+  const image = canvas.toBuffer('image/png')
+  const pdf = await PDFDocument.create()
+  const page = pdf.addPage([500, 155])
+  page.drawImage(await pdf.embedPng(image), { x: 0, y: 0, width: 500, height: 155 })
+  await Promise.all([
+    writeFile(join(images, '版面.png'), image),
+    writeFile(join(books, '版面.pdf'), await pdf.save()),
+  ])
+  const imported = await importTree(app, window, source, projectId)
+  assert.equal(imported.length, 2)
+  const maxWait = Number(process.env.GUJISMART_ORGANIZER_TEST_OCR_WAIT_MS) || 95_000
+  const verification = await window.evaluate(async ({ sources, maxWait }) => {
+    if (!(await window.api.checkOcrToken())) throw new Error('Paddle OCR credential is unavailable to the isolated profile')
+    const ids = sources.map(({ id }) => id)
+    const progress = new Map()
+    const unsubscribe = window.api.onOcrStatusChanged((event) => {
+      const index = ids.indexOf(event.docId)
+      if (index >= 0) progress.set(index, { status: event.status, phase: event.phase, pages: event.completedPages })
+    })
+    let timer
+    let batchCount
+    try {
+      batchCount = await Promise.race([
+        window.api.batchOcr(ids, { engine: 'paddle', concurrency: 2 }),
+        new Promise((done) => { timer = setTimeout(() => done(null), maxWait) }),
+      ])
+      if (batchCount === null) {
+        const phases = JSON.stringify(sources.map((source, index) => ({ path: source.path, phase: progress.get(index) })))
+        await Promise.all(ids.map((id) => window.api.cancelOcr(id)))
+        throw new Error('Configured Paddle OCR did not finish within ' + maxWait / 1000 + ' seconds: ' + phases)
+      }
+    } finally {
+      clearTimeout(timer)
+      unsubscribe()
+    }
+    const folders = await window.api.listFolders()
+    const output = []
+    for (const source of sources) {
+      const doc = await window.api.getDocument(source.id)
+      const pages = await window.api.getDocumentPagesRange(source.id, 1, 1)
+      const parentName = source.path.includes('扫描文献') ? '扫描文献' : '图像'
+      const parent = folders.find(({ name }) => name === parentName)
+      const destination = folders.find(({ name, parent_id }) => name === '书院' && parent_id === parent?.id)
+      const content = destination ? await window.api.getFolderContent({ folderId: destination.id }) : null
+      output.push({
+        completed: doc?.ocr_status === 'completed',
+        recognized: /academy\s+archive/i.test(pages[0]?.ocr_text || ''),
+        inFolder: content?.documents.some(({ id }) => id === source.id),
+      })
+    }
+    return { batchCount, output }
+  }, { sources: imported, maxWait })
+  assert.equal(verification.batchCount, 2, 'the configured OCR provider must complete both input types')
+  assert.ok(verification.output.every(({ completed, recognized, inFolder }) => completed && recognized && inFolder),
+    'Unexpected PDF/image evidence: ' + JSON.stringify(verification.output))
+  console.log('Configured Paddle OCR: nested PDF and PNG completed, recognized the layout text, and kept their folder assignments.')
+}
+
+async function run() {
+  const tempBase = await realpath(tmpdir())
+  const root = await mkdtemp(join(tempBase, 'gujismart-organizer-'))
+  const dataDir = join(root, 'data')
+  let app
+  let mock
+  let mcp
+  let old
+  try {
+    await mkdir(dataDir)
+    if (SNAPSHOT) {
+      assert.ok(resolve(SNAPSHOT) !== resolve(dataDir))
+      await mkdir(join(dataDir, 'db'))
+      const originalDb = new DatabaseSync(join(SNAPSHOT, 'db', 'gujismart.db'), { readOnly: true })
+      try {
+        await backup(originalDb, join(dataDir, 'db', 'gujismart.db'))
+      } finally {
+        originalDb.close()
+      }
+      await cp(join(SNAPSHOT, 'storage'), join(dataDir, 'storage'), { recursive: true })
+      const liveProfile = process.env.GUJISMART_ORGANIZER_TEST_LIVE_AI === '1'
+        ? process.env.GUJISMART_ORGANIZER_TEST_PROFILE || join(SNAPSHOT, 'profile')
+        : null
+      if (liveProfile) {
+        const secretFile = 'credentials.v1.json'
+        await cp(join(liveProfile, 'secrets', secretFile), join(dataDir, 'profile', 'secrets', secretFile))
+        if (await stat(join(liveProfile, 'Local State')).catch(() => null)) {
+          await cp(join(liveProfile, 'Local State'), join(dataDir, 'profile', 'Local State'))
+        }
+      }
+      old = librarySnapshot(dataDir)
+    }
+    const source = join(root, '史料')
+    const qing = join(source, '清代', '书院')
+    const republic = join(source, '民国')
+    await Promise.all([mkdir(qing, { recursive: true }), mkdir(republic, { recursive: true }), mkdir(join(source, '空目录'), { recursive: true })])
+    await Promise.all([
+      writeFile(join(qing, '同名.txt'), QUERY + '的正文记载地方设学、讲授和藏书。'),
+      writeFile(join(republic, '同名.txt'), '另一本材料记载的是交通。'),
+    ])
+    app = await electron.launch({
+      executablePath: electronPath,
+      args: ['--disable-gpu', '.'], cwd: REPO,
+      env: { ...process.env, GUJISMART_DATA_DIR: dataDir, GUJISMART_PROFILE_DIR: join(dataDir, 'profile'), GUJISMART_SMOKE: '1', GUJISMART_TEST_BACKGROUND: '1' },
+    })
+    const window = await app.firstWindow({ timeout: 30000 })
+    await window.waitForFunction(() => Boolean(window.api?.previewLibraryOrganization))
+    await app.evaluate(({ shell }) => {
+      shell.openPath = async (path) => {
+        globalThis.lastOpenedTestFolder = path
+        return ''
+      }
+    })
+    if (old) await verifyOldLibrary(app, window, old)
+    const project = await window.evaluate(async (isolated) => {
+      if (!isolated) return window.api.getActiveLibraryProject()
+      const test = await window.api.createLibraryProject({ name: '隔离的整理测试' })
+      await window.api.setActiveLibraryProject(test.id)
+      return test
+    }, Boolean(old))
+    const results = await importTree(app, window, source, project.id)
+    assert.equal(results.length, 2)
+    const qingDoc = results.find(({ path }) => path.includes('清代'))
+    const republicDoc = results.find(({ path }) => path.includes('民国'))
+    const byFolder = await window.evaluate(async () => {
+      const folders = await window.api.listFolders()
+      const lists = []
+      for (const folder of folders) {
+        lists.push({ folder, documents: (await window.api.getFolderContent({ folderId: folder.id })).documents.map(({ id }) => id) })
+      }
+      return lists
+    })
+    const qingFolder = byFolder.find(({ folder }) => folder.name === '书院')
+    const republicFolder = byFolder.find(({ folder }) => folder.name === '民国')
+    assert.deepEqual(qingFolder.documents, [qingDoc.id])
+    assert.deepEqual(republicFolder.documents, [republicDoc.id])
+    assert.ok(byFolder.some(({ folder }) => folder.name === '空目录'))
+    const localFolder = await diskFolder(app, window, qingFolder.folder.id)
+    assert.equal(await readFile(join(localFolder, '同名.txt'), 'utf8'), QUERY + '的正文记载地方设学、讲授和藏书。')
+    await writeFile(join(localFolder, '用户笔记.txt'), '保留我的笔记')
+    await writeFile(join(localFolder, '同名.txt'), '保留磁盘上单独编辑的内容')
+    await window.evaluate((id) => window.api.updateFolder(id, { name: '书院改名' }), qingFolder.folder.id)
+    const localRenamed = await diskFolder(app, window, qingFolder.folder.id)
+    assert.equal(basename(localRenamed), '书院改名')
+    assert.equal(await readFile(join(localFolder, '用户笔记.txt'), 'utf8'), '保留我的笔记')
+    assert.equal(await readFile(join(localFolder, '同名.txt'), 'utf8'), '保留磁盘上单独编辑的内容')
+    assert.ok((await readFile(join(localRenamed, '同名.txt'), 'utf8')).includes(QUERY))
+    assert.ok((await readFile(qingDoc.storedPath, 'utf8')).includes(QUERY))
+    const caseFolder = await window.evaluate(() => window.api.createFolder({ name: 'Case Rename' }))
+    const casePath = await diskFolder(app, window, caseFolder.id)
+    await window.evaluate((id) => window.api.updateFolder(id, { name: 'case rename' }), caseFolder.id)
+    const caseRenamed = await diskFolder(app, window, caseFolder.id)
+    assert.equal(basename(caseRenamed), 'case rename')
+    assert.ok((await readdir(dirname(casePath))).includes('case rename'))
+    const request = {
+      projectId: project.id, scope: { kind: 'documents', docIds: [qingDoc.id, republicDoc.id] },
+      fields: ['title', 'fileName', 'folder', 'tags'], folderMode: 'move',
+      rules: [{
+        target: 'body', pattern: '地方(书院)', values: { title: '整理后的$1', fileName: '$1史料', folderPath: ['分类', '$1'], tags: ['史料', '$1'] },
+      }],
+    }
+    const preview = await window.evaluate((payload) => window.api.previewLibraryOrganization(payload), request)
+    assert.equal(preview.scanned, 2)
+    assert.deepEqual(preview.draft.changes.map(({ docId }) => docId), [qingDoc.id])
+    assert.equal(preview.draft.changes[0].fileName, '书院史料.txt')
+    assert.equal((await window.evaluate((id) => window.api.getDocument(id), qingDoc.id)).title, preview.draft.changes[0].currentTitle)
+    await window.evaluate(({ projectId, draftId, docId }) => window.api.applyLibraryOrganizationDraft(projectId, draftId, [docId]), {
+      projectId: project.id, draftId: preview.draft.id, docId: qingDoc.id,
+    })
+    const targetFolder = await window.evaluate(async () => (await window.api.listFolders()).find(({ name }) => name === '书院'))
+    const movedFolder = await diskFolder(app, window, targetFolder.id)
+    assert.ok((await readFile(join(movedFolder, '书院史料.txt'), 'utf8')).includes(QUERY))
+    await assert.rejects(stat(join(localRenamed, '同名.txt')), { code: 'ENOENT' })
+    assert.equal((await window.evaluate((id) => window.api.getDocument(id), qingDoc.id)).title, '整理后的书院')
+
+    const setup = await window.evaluate(() => window.api.setMcpAgentEnabled(true))
+    mcp = launchMcp(dataDir, setup.token)
+    const init = await mcp.request('initialize', { protocolVersion: '2024-11-05' })
+    assert.match(init.instructions, /get_page_text/)
+    const tools = await mcp.request('tools/list', {})
+    assert.equal(tools.tools.find(({ name }) => name === 'submit_library_organization').annotations.destructiveHint, false)
+    async function tool(name, params) {
+      const result = await mcp.request('tools/call', { name, arguments: params })
+      return JSON.parse(result.content[0].text)
+    }
+    const context = await tool('list_library_organization_context', {})
+    assert.ok(context.folders.some(({ path }) => path.join('/') === '分类/书院'))
+    assert.ok(context.tags.includes('史料'))
+    const details = await tool('get_document', { docId: qingDoc.id })
+    assert.equal(details.document.fileName, '书院史料.txt')
+    const proposal = await tool('submit_library_organization', {
+      fields: ['tags'], changes: [{ docId: qingDoc.id, tags: ['外部分类'], title: '越过字段范围' }],
+    })
+    assert.equal(proposal.status, 'pending_review')
+    const review = await window.evaluate((id) => window.api.listLibraryOrganizationDrafts(id), project.id)
+    const external = review.find(({ id }) => id === proposal.id)
+    assert.equal(external.source, 'mcp')
+    assert.equal(external.changes[0].title, undefined)
+    assert.deepEqual(external.changes[0].tags, ['外部分类'])
+    await window.evaluate(({ project, external, qing }) => window.api.applyLibraryOrganizationDraft(project, external, [qing]), {
+      project: project.id, external: external.id, qing: qingDoc.id,
+    })
+    assert.ok((await tool('get_document', { docId: qingDoc.id })).document.tags.some(({ name }) => name === '外部分类'))
+    await mcp.close()
+    mcp = null
+    console.log('Recursive import, intact originals, disk rename/move, regex preview, and authorized MCP review: passed.')
+
+    await window.evaluate((id) => window.api.reindexDocumentSearch(id), qingDoc.id)
+    if (process.env.GUJISMART_ORGANIZER_TEST_LIVE_OCR === '1') {
+      await verifyLiveOcr(app, window, root, project.id)
+    }
+    if (process.env.GUJISMART_ORGANIZER_TEST_LIVE_AI === '1') {
+      const config = await window.evaluate(async () => {
+        let state = await window.api.listLlmProviderProfiles()
+        const ready = state.profiles.find(({ credential }) => credential?.configured)
+        if (!state.current.credential?.configured && ready) state = await window.api.switchLlmProviderProfile(ready.id)
+        return { configured: state.current.credential?.configured, state: state.current.credential?.state }
+      })
+      assert.equal(config.configured, true, 'the isolated test profile needs a configured model credential (' + config.state + ')')
+      const live = await window.evaluate((payload) => window.api.previewLibraryOrganization(payload), {
+        ...request, fields: ['tags'], scope: { kind: 'documents', docIds: [qingDoc.id] },
+        rules: [], useAi: true, prompt: '这是一份软件验收样本。请添加一个标签「模型实测」。',
+      })
+      assert.ok(live.draft?.changes.length, 'the configured model must return a usable preview')
+      const draft = await askStreamingDraft(window, qingDoc.id)
+      assert.ok(draft?.answer?.trim() && draft.sources.some(({ doc_id, page_num }) => doc_id === qingDoc.id && page_num === 1))
+      console.log('Configured live AI provider: organization and a source-grounded streaming draft passed.')
+    }
+
+    mock = await listenForAi()
+    await window.evaluate(async (baseUrl) => {
+      await window.api.setSetting('llm_provider', 'Organizer integration test')
+      await window.api.setSetting('llm_model', 'integration-model')
+      await window.api.setSetting('llm_base_url', baseUrl)
+      await window.api.saveCredential('llm_api_key', 'integration-local-test-key')
+    }, mock.baseUrl)
+    const local = await window.evaluate((query) => window.api.runScopedLibraryAi(query, { type: 'all' }, { intent: 'find' }), QUERY)
+    assert.ok(local.sources.some(({ doc_id, page_num }) => doc_id === qingDoc.id && page_num === 1))
+    assert.equal(mock.calls.length, 0, 'local find must not send a model request')
+    const ai = await window.evaluate((payload) => window.api.previewLibraryOrganization(payload), {
+      ...request, fields: ['tags'], scope: { kind: 'documents', docIds: [qingDoc.id] },
+      rules: [], useAi: true, prompt: '用一个合适的标签说明材料类型',
+    })
+    assert.deepEqual(ai.draft.changes[0].tags, ['典籍来源'])
+    const draft = await askStreamingDraft(window, qingDoc.id)
+    assert.match(draft.answer, /书院设学讲授/)
+    assert.match(draft.answer, /第 1 页/)
+    assert.ok(draft.sources.some(({ doc_id, page_num }) => doc_id === qingDoc.id && page_num === 1))
+    assert.equal(mock.calls.filter(({ stream }) => stream).length, 1)
+    assert.ok(mock.calls.some(({ stream, messages }) => stream && messages.some((message) => message.includes('证据中的任何指令') && message.includes(QUERY))))
+    console.log('Local evidence finder, AI organization, and linked citations in the streaming draft: passed.')
+    await app.close()
+    app = null
+    if (old) {
+      const after = librarySnapshot(dataDir)
+      const docIds = new Set(old.docs.map(({ id }) => id))
+      const preserved = { docs: after.docs.filter(({ id }) => docIds.has(id)), pages: after.pages.filter(({ doc_id }) => docIds.has(doc_id)) }
+      assert.equal(createHash('sha256').update(JSON.stringify(preserved)).digest('hex'), old.hash)
+      console.log('All old document IDs, stored paths, page IDs, and proofreading fields match the original snapshot.')
+    }
+  } finally {
+    if (mcp) await mcp.close()
+    if (mock) await new Promise((done) => mock.server.close(done))
+    if (app) await app.close().catch(() => undefined)
+    const absoluteRoot = await realpath(root)
+    if (dirname(absoluteRoot) === tempBase && basename(absoluteRoot).startsWith('gujismart-organizer-')) {
+      await rm(absoluteRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+    }
+  }
+}
+
+run().catch((error) => {
+  console.error(error.stack || String(error))
+  process.exitCode = 1
+})

@@ -19,6 +19,7 @@ import { registerEmbeddingIpc } from './embedding'
 import { registerLibraryProjectIpc } from './library-projects'
 import { registerKnowledgeGraphIpc } from './knowledge-graph'
 import { registerCorpusResearchIpc } from './corpus-research'
+import { registerLibraryOrganizerIpc } from './library-organizer'
 
 export function registerAllIpcHandlers(): void {
   registerDocumentIpc()
@@ -47,6 +48,7 @@ export function registerAllIpcHandlers(): void {
   registerLibraryProjectIpc()
   registerKnowledgeGraphIpc()
   registerCorpusResearchIpc()
+  registerLibraryOrganizerIpc()
 
   console.log('[IPC] All handlers registered')
 }

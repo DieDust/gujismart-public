@@ -87,7 +87,7 @@ assertIncludes(aiPanel, 'prepareResearchFromUnifiedPrompt', 'AI panel should pre
 assertIncludes(aiPanel, 'runResearchEndToEnd', 'AI panel should support one-click research execution from the shared prompt box')
 assertIncludes(aiPanel, 'autoGenerateReport: true', 'AI panel should generate the report as part of the one-click research flow')
 assertIncludes(aiPanel, 'handleUnifiedPromptSubmit', 'AI panel should route the shared prompt to question answering or research execution')
-assertIncludes(aiPanel, 'activeTab === \'research\' || isResearchExtractionPrompt(nextQuestion)', 'research tab and extraction-like prompts should run the research flow instead of direct QA')
+assertIncludes(aiPanel, "activeTab === 'research' || (evidenceIntent === 'auto' && isResearchExtractionPrompt(nextQuestion))", 'research and automatic extraction prompts should run the research flow, while explicit QA and drafting keep their selected intent')
 assertIncludes(aiPanel, 'await runResearchEndToEnd(nextQuestion)', 'unified research input should execute planning, retrieval, extraction, and report generation together')
 assertIncludes(aiPanel, '点击一次就会完成统计、抽取和报告', 'research panel should explain the one-click complete flow')
 assertIncludes(aiPanel, '开始完整分析', 'AI panel should expose one primary complete-analysis action')

@@ -69,6 +69,16 @@ async function main() {
     assert.strictEqual(overlapPaths.filter((item) => item.endsWith('nested.pdf')).length, 1)
     await service.release(11, overlapSelection.selectionId)
 
+    const excluded = await fsp.realpath(overlapChild)
+    const parentOnly = await service.create(11, [overlapRoot], excluded)
+    const parentBatch = await service.readBatch(11, parentOnly.selectionId, null, 10)
+    assert.deepStrictEqual(parentBatch.items.map((item) => item.displayName), ['root.pdf'])
+    await service.release(11, parentOnly.selectionId)
+    await assert.rejects(
+      service.create(11, [overlapChild], excluded),
+      (error) => error && error.code === 'CAPABILITY_ARCHIVE_DIRECTORY',
+    )
+
     const singleDirectory = path.join(tempRoot, 'single-directory')
     await fsp.mkdir(singleDirectory)
     await fsp.writeFile(path.join(singleDirectory, 'only.pdf'), 'single')

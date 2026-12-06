@@ -65,6 +65,7 @@ import { FileCapabilityError, fileCapabilityService } from '../file-capabilities
 import { cancelLegacyImportQueueTasks, registerLegacyImportQueueState } from '../task-import-compat'
 import { attachCanonicalPageContent } from '../canonical-content'
 import { importSelectionService } from '../import-selections'
+import { getLibraryArchiveRoot } from '../library-file-sync'
 import {
   assertDocumentInLibraryProject,
   captureActiveLibraryProjectId,
@@ -1444,15 +1445,16 @@ function normalizeLibraryImportQueueState(value: unknown): LibraryImportQueueSta
 
 function capabilityFailure(error: unknown): CapabilityResult<never> {
   const code = error instanceof FileCapabilityError ? error.code : 'CAPABILITY_INVALID_REQUEST'
+  const messages: Partial<Record<typeof code, string>> = {
+    CAPABILITY_EXPIRED: '文件授权已过期，请重新选择',
+    CAPABILITY_OWNER_MISMATCH: '文件授权不属于当前窗口',
+    CAPABILITY_ARCHIVE_DIRECTORY: '所选文件夹由文库自动生成，请选择要导入的原资料目录',
+  }
   return {
     ok: false,
     error: {
       code,
-      message: code === 'CAPABILITY_EXPIRED'
-        ? '文件授权已过期，请重新选择'
-        : code === 'CAPABILITY_OWNER_MISMATCH'
-          ? '文件授权不属于当前窗口'
-          : '文件授权无效，请重新选择',
+      message: messages[code] || '文件授权无效，请重新选择',
     },
   }
 }
@@ -4777,7 +4779,7 @@ export function registerDocumentIpc(): void {
       return { ok: false, error: { code: 'CAPABILITY_INVALID_REQUEST', message: '未选择文件' } }
     }
     try {
-      return { ok: true, value: await importSelectionService.create(event.sender.id, result.filePaths) }
+      return { ok: true, value: await importSelectionService.create(event.sender.id, result.filePaths, await getLibraryArchiveRoot()) }
     } catch (error) {
       return capabilityFailure(error)
     }
@@ -4785,7 +4787,7 @@ export function registerDocumentIpc(): void {
 
   ipcMain.handle('documents:grantDroppedImportSources', async (event, trustedPaths: string[]): Promise<CapabilityResult<ImportSelection>> => {
     try {
-      return { ok: true, value: await importSelectionService.create(event.sender.id, trustedPaths) }
+      return { ok: true, value: await importSelectionService.create(event.sender.id, trustedPaths, await getLibraryArchiveRoot()) }
     } catch (error) {
       return capabilityFailure(error)
     }
@@ -4845,11 +4847,30 @@ export function registerDocumentIpc(): void {
 
     const now = new Date().toISOString()
     const results: InternalImportDocumentResult[] = []
+    const folderAssignments = new Map(options?.folderAssignments || [])
+    function assignImportedFolder(docId: string, folderId: string | undefined): void {
+      if (!folderId) return
+      if (!queryOne('SELECT 1 FROM folders WHERE id = ? AND library_project_id = ?', [folderId, libraryProjectId])) {
+        throw new Error('导入目标文件夹已不存在')
+      }
+      run('INSERT OR IGNORE INTO document_folders (doc_id, folder_id) VALUES (?, ?)', [docId, folderId])
+    }
+    function storeImportedDocument(docId: string, folderId: string | undefined, values: unknown[]): void {
+      transaction(() => {
+        run(`INSERT INTO documents (
+          id, library_project_id, title, author, dynasty, source, doc_type, file_path, thumb_path, page_count,
+          ocr_status, proof_status, import_status, is_favorite, favorite_at, read_status,
+          rating, last_opened_at, metadata_status, metadata, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, values)
+        assignImportedFolder(docId, folderId)
+      })
+    }
     let importFileIndex = 0
 
     for (const [fileIndex, entry] of lease.entries.entries()) {
       const filePath = entry.path
       const sourceGrantId = entry.grantId
+      const folderId = folderAssignments.get(sourceGrantId)
       const resultStartIndex = results.length
       importFileIndex = fileIndex + 1
       fileCapabilityService.renewFileBatch(lease.leaseId, IMPORT_FILE_LEASE_TTL_MS)
@@ -4917,6 +4938,7 @@ export function registerDocumentIpc(): void {
               throw new Error(restored.error || 'PDF 补回失败')
             }
             ensureDocumentLibraryProjectMembership(existing.id, libraryProjectId)
+            assignImportedFolder(existing.id, folderId)
             results.push({
               id: existing.id,
               title: existing.title,
@@ -4952,18 +4974,16 @@ export function registerDocumentIpc(): void {
             : JSON.stringify(rawRecord.metadata || {})
           const metadata = {
             import_source_type: 'paddle_json',
-            original_json_path: filePath,
+            original_file_name: basename(filePath),
             imported_at: now,
             ...parseMaybeJson<JsonRecord>(metadataPayload, {}),
           }
+          mkdirSync(destDir, { recursive: true })
+          await copyFile(filePath, destPath)
+          allowFileAccessPath(destPath)
 
-          run(
-            `INSERT INTO documents (
-              id, library_project_id, title, author, dynasty, source, doc_type, file_path, thumb_path, page_count,
-              ocr_status, proof_status, import_status, is_favorite, favorite_at, read_status,
-              rating, last_opened_at, metadata_status, metadata, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [id, libraryProjectId, docTitle, rawRecord.author || null, rawRecord.dynasty || null, rawRecord.source || 'Paddle OCR JSON', rawRecord.doc_type || 'unknown', null, null, pages.length, 'processing', 'pending', 'processing', 0, null, 'unread', null, null, 'pending', JSON.stringify(metadata), now, now]
+          storeImportedDocument(id, folderId,
+            [id, libraryProjectId, docTitle, rawRecord.author || null, rawRecord.dynasty || null, rawRecord.source || 'Paddle OCR JSON', rawRecord.doc_type || 'unknown', destPath, null, pages.length, 'processing', 'pending', 'processing', 0, null, 'unread', null, null, 'pending', JSON.stringify(metadata), now, now]
           )
 
           for (let index = 0; index < pages.length; index += DOCUMENT_DB_INSERT_CHUNK_SIZE) {
@@ -5046,12 +5066,7 @@ export function registerDocumentIpc(): void {
             file_kind: ebookFingerprint.kind,
           }
 
-          run(
-            `INSERT INTO documents (
-              id, library_project_id, title, author, dynasty, source, doc_type, file_path, thumb_path, page_count,
-              ocr_status, proof_status, import_status, is_favorite, favorite_at, read_status,
-              rating, last_opened_at, metadata_status, metadata, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          storeImportedDocument(id, folderId,
             [
               id,
               libraryProjectId,
@@ -5132,6 +5147,7 @@ export function registerDocumentIpc(): void {
                 throw new Error(restored.error || 'PDF 补回失败')
               }
               ensureDocumentLibraryProjectMembership(existing.id, libraryProjectId)
+              assignImportedFolder(existing.id, folderId)
               results.push({
                 id: existing.id,
                 title: existing.title,
@@ -5210,12 +5226,7 @@ export function registerDocumentIpc(): void {
             file_kind: isImageFile ? 'image' : 'file',
           }
 
-        run(
-          `INSERT INTO documents (
-            id, library_project_id, title, author, dynasty, source, doc_type, file_path, thumb_path, page_count,
-            ocr_status, proof_status, import_status, is_favorite, favorite_at, read_status,
-            rating, last_opened_at, metadata_status, metadata, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        storeImportedDocument(id, folderId,
           [
             id,
             libraryProjectId,

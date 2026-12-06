@@ -321,6 +321,7 @@ export type FileCapabilityErrorCode =
   | 'CAPABILITY_TARGET_MISSING'
   | 'CAPABILITY_TARGET_CHANGED'
   | 'CAPABILITY_SYMLINK_REJECTED'
+  | 'CAPABILITY_ARCHIVE_DIRECTORY'
   | 'CAPABILITY_BATCH_LIMIT'
   | 'CAPABILITY_INVALID_REQUEST'
   | 'CAPABILITY_LEASE_UNKNOWN'
@@ -515,6 +516,13 @@ export interface ImportSelectionBatch {
   items: ImportSelectionBatchItem[]
   nextCursor: string | null
   done: boolean
+}
+
+export interface ImportFolderPlacementOptions {
+  parentId?: string | null
+  libraryProjectId?: string
+  includeDirectories: boolean
+  directorySourceIds?: string[]
 }
 
 export interface LibraryImportQueueJobSnapshotV1 {
@@ -788,6 +796,7 @@ export interface ImportProgressEvent {
 export interface ImportDocumentOptions {
   ocrEngine?: OcrEngine
   libraryProjectId?: string
+  folderAssignments?: Array<[grantId: string, folderId: string]>
 }
 
 export interface BatchOcrOptions {
@@ -3617,11 +3626,71 @@ export interface AiTaskOptions {
   [key: string]: unknown
 }
 
+export type AiEvidenceIntent = 'question' | 'find' | 'draft'
+
 export interface AiQuestionOptions {
   limit?: number
   sessionId?: string | null
   sessionTitle?: string
   requestId?: string
+  intent?: AiEvidenceIntent
+}
+
+export type LibraryOrganizationField = 'title' | 'fileName' | 'folder' | 'tags'
+export type LibraryOrganizationFolderMode = 'add' | 'move'
+export type LibraryOrganizationScope =
+  | { kind: 'project' }
+  | { kind: 'folder'; folderId: string }
+  | { kind: 'unfiled' }
+  | { kind: 'documents'; docIds: string[] }
+
+export interface LibraryOrganizationValues {
+  title?: string
+  fileName?: string
+  folderPath?: string[]
+  tags?: string[]
+}
+
+export interface LibraryOrganizationRule {
+  target: 'title' | 'fileName' | 'body'
+  pattern: string
+  flags?: string
+  values: LibraryOrganizationValues
+}
+
+export interface LibraryOrganizationRequest {
+  projectId: string
+  scope: LibraryOrganizationScope
+  fields: LibraryOrganizationField[]
+  folderMode: LibraryOrganizationFolderMode
+  rules: LibraryOrganizationRule[]
+  useAi?: boolean
+  prompt?: string
+  afterId?: string | null
+  untilId?: string | null
+}
+
+export interface LibraryOrganizationChange extends LibraryOrganizationValues {
+  docId: string
+  currentTitle: string
+  currentFileName: string | null
+  currentFolders: string[][]
+  currentTags: string[]
+}
+
+export interface LibraryOrganizationDraft {
+  id: string
+  source: 'rules' | 'ai' | 'mcp'
+  createdAt: string
+  folderMode: LibraryOrganizationFolderMode
+  changes: LibraryOrganizationChange[]
+}
+
+export interface LibraryOrganizationPreview {
+  draft: LibraryOrganizationDraft | null
+  scanned: number
+  nextId: string | null
+  untilId: string | null
 }
 
 export interface AiQuestionResponse extends EvidenceQaResponse {

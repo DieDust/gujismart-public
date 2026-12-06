@@ -24,6 +24,9 @@ interface LegacyVersionRow {
   ocr_text_ref: string | null
 }
 
+const CANONICAL_TEXT_COLUMNS = 'id, doc_id, page_num, ocr_text, ocr_text_ref, proofed_text, proofed_text_ref, '
+  + 'ocr_status, proof_status, active_ocr_artifact_id, proof_base_artifact_id, proof_base_stale'
+
 function textHash(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
@@ -129,7 +132,7 @@ export function listCanonicalPageContents(
   const cursor = options?.cursor ? Number(options.cursor) : 0
   if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('canonical_cursor_invalid')
   const rows = queryAll<CanonicalPageRow & { rowid: number }>(
-    'SELECT rowid, * FROM pages WHERE doc_id = ? AND rowid > ? ORDER BY rowid LIMIT ?',
+    `SELECT rowid, ${CANONICAL_TEXT_COLUMNS} FROM pages WHERE doc_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
     [docId, cursor, limit + 1],
   )
   const page = rows.slice(0, limit).map(hydratePagePayloadRow)
@@ -137,6 +140,14 @@ export function listCanonicalPageContents(
     items: attachCanonicalPageContent(page).map((row) => row.canonical_content as CanonicalPageContent),
     nextCursor: rows.length > limit ? String(page[page.length - 1].rowid) : null,
   }
+}
+
+export function listCanonicalPageWindow(docId: string, first: number, last: number): CanonicalPageContent[] {
+  const rows = queryAll<CanonicalPageRow>(
+    `SELECT ${CANONICAL_TEXT_COLUMNS} FROM pages WHERE doc_id = ? AND page_num BETWEEN ? AND ? ORDER BY page_num`,
+    [docId, first, last],
+  ).map(hydratePagePayloadRow)
+  return attachCanonicalPageContent(rows).map((row) => row.canonical_content as CanonicalPageContent)
 }
 
 export function attachCanonicalPageContent<T extends DocumentPage>(pages: T[]): T[] {

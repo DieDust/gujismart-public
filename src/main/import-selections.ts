@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import type { Dir } from 'fs'
 import { lstat, opendir, realpath, stat } from 'fs/promises'
-import { basename, extname, isAbsolute, relative, resolve } from 'path'
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'path'
 import {
   FileCapabilityError,
   fileCapabilityService,
@@ -24,6 +24,18 @@ interface DirectoryCursor {
   sourceId: string
   rootPath: string
   handle: Dir | null
+  announced: boolean
+}
+
+interface DirectoryDiscovery {
+  sourceId: string
+  segments: string[]
+}
+
+export interface ImportFolderPlacement extends DirectoryDiscovery {
+  rootName: string
+  rootPath: string
+  grantId?: string
 }
 
 interface BatchCandidate {
@@ -51,8 +63,11 @@ interface ImportSelectionSession {
   pendingFiles: SelectionSource[]
   pendingDirectories: DirectoryCursor[]
   retryCandidates: BatchCandidate[]
+  retryDirectories: DirectoryDiscovery[]
+  lastBatch: { directories: DirectoryDiscovery[]; files: Map<string, BatchCandidate> } | null
   emittedCanonicalPaths: Set<string>
   completedAt: number | null
+  archiveRoot?: string
 }
 
 export interface ImportSelectionServiceOptions {
@@ -72,7 +87,11 @@ function fail(code: ConstructorParameters<typeof FileCapabilityError>[0]): never
 
 function isInside(rootPath: string, candidatePath: string): boolean {
   const rel = relative(rootPath, candidatePath)
-  return rel === '' || (!rel.startsWith(`..`) && !isAbsolute(rel))
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+function relativeSegments(root: string, path: string): string[] {
+  return relative(root, path).split(sep).filter(Boolean)
 }
 
 async function inspectRoot(rawPath: string): Promise<SelectionSource | null> {
@@ -132,7 +151,7 @@ export class ImportSelectionService {
     this.maxCompletedSelections = options.maxCompletedSelections ?? MAX_ACTIVE_SELECTIONS * 2
   }
 
-  async create(ownerId: number, trustedPaths: string[]): Promise<ImportSelection> {
+  async create(ownerId: number, trustedPaths: string[], archiveRoot?: string): Promise<ImportSelection> {
     if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || !Array.isArray(trustedPaths) || trustedPaths.length === 0) {
       fail('CAPABILITY_INVALID_REQUEST')
     }
@@ -141,11 +160,17 @@ export class ImportSelectionService {
     if (activeSelectionCount >= this.maxActiveSelections) fail('CAPABILITY_BATCH_LIMIT')
     const normalized = [...new Set(trustedPaths.map((item) => String(item || '').trim()).filter(Boolean))]
     const inspected: SelectionSource[] = []
+    let skippedArchive = false
     for (const item of normalized) {
       const source = await inspectRoot(item)
-      if (source) inspected.push(source)
+      if (!source) continue
+      if (source.kind === 'directory' && archiveRoot && isInside(archiveRoot, source.canonicalPath)) {
+        skippedArchive = true
+        continue
+      }
+      inspected.push(source)
     }
-    if (inspected.length === 0) fail('CAPABILITY_INVALID_REQUEST')
+    if (inspected.length === 0) fail(skippedArchive ? 'CAPABILITY_ARCHIVE_DIRECTORY' : 'CAPABILITY_INVALID_REQUEST')
     const createdAt = Date.now()
     const session: ImportSelectionSession = {
       id: randomUUID(),
@@ -157,10 +182,15 @@ export class ImportSelectionService {
       pendingFiles: inspected.filter((source) => source.kind === 'file'),
       pendingDirectories: inspected
         .filter((source) => source.kind === 'directory')
-        .map((source) => ({ path: source.canonicalPath, sourceId: source.sourceId, rootPath: source.canonicalPath, handle: null })),
+        .map((source) => ({
+          path: source.canonicalPath, sourceId: source.sourceId, rootPath: source.canonicalPath, handle: null, announced: false,
+        })),
       retryCandidates: [],
+      retryDirectories: [],
+      lastBatch: null,
       emittedCanonicalPaths: new Set(),
       completedAt: null,
+      archiveRoot,
     }
     this.sessions.set(session.id, session)
     return this.toPublicSelection(session)
@@ -173,8 +203,8 @@ export class ImportSelectionService {
     if ((cursor ?? '0') !== expectedCursor) fail('CAPABILITY_INVALID_REQUEST')
     const limit = Math.min(MAX_BATCH_SIZE, Math.max(1, Math.floor(Number(requestedLimit) || MAX_BATCH_SIZE)))
     for (const source of session.sources) await revalidateSource(source)
-    const candidates = session.retryCandidates.length > 0
-      ? [...session.retryCandidates]
+    const { candidates, directories } = session.retryCandidates.length > 0
+      ? { candidates: session.retryCandidates, directories: session.retryDirectories }
       : await this.collectCandidates(session, limit)
 
     let grants: FileCapabilityRef[]
@@ -190,9 +220,15 @@ export class ImportSelectionService {
         : []
     } catch (error) {
       session.retryCandidates = candidates
+      session.retryDirectories = directories
       throw error
     }
     session.retryCandidates = []
+    session.retryDirectories = []
+    session.lastBatch = {
+      directories,
+      files: new Map(grants.map((grant, index) => [grant.grantId, candidates[index]])),
+    }
     candidates.forEach((candidate) => session.emittedCanonicalPaths.add(candidate.path))
     session.cursor += 1
     const done = session.pendingFiles.length === 0 && session.pendingDirectories.length === 0
@@ -209,6 +245,41 @@ export class ImportSelectionService {
     }
     if (done) this.completeSession(session)
     return result
+  }
+
+  getFolderPlacements(
+    ownerId: number,
+    selectionId: string,
+    grantIds: string[],
+    includeDirectories: boolean,
+    directorySourceIds?: string[],
+  ): ImportFolderPlacement[] {
+    const session = this.requireSession(ownerId, selectionId)
+    const batch = session.lastBatch
+    if (!batch || !Array.isArray(grantIds) || grantIds.length > MAX_BATCH_SIZE) fail('CAPABILITY_INVALID_REQUEST')
+    const sources = new Map(session.sources
+      .filter((source) => source.kind === 'directory')
+      .map((source) => [source.sourceId, source]))
+    const selectedSources = directorySourceIds ? new Set(directorySourceIds) : null
+    const placements: ImportFolderPlacement[] = []
+    for (const directory of includeDirectories ? batch.directories : []) {
+      const source = sources.get(directory.sourceId)
+      if (source && (!selectedSources || selectedSources.has(source.sourceId))) {
+        placements.push({ ...directory, rootName: source.displayName, rootPath: source.canonicalPath })
+      }
+    }
+    for (const grantId of new Set(grantIds)) {
+      const file = batch.files.get(grantId)
+      if (!file) fail('CAPABILITY_INVALID_REQUEST')
+      const source = sources.get(file.sourceId)
+      if (source) {
+        placements.push({
+          grantId, sourceId: source.sourceId, rootName: source.displayName, rootPath: source.canonicalPath,
+          segments: relativeSegments(source.canonicalPath, dirname(file.path)),
+        })
+      }
+    }
+    return placements
   }
 
   async getDirectorySourcePath(ownerId: number, selectionId: string, sourceId: string): Promise<string> {
@@ -268,8 +339,12 @@ export class ImportSelectionService {
     }
   }
 
-  private async collectCandidates(session: ImportSelectionSession, limit: number): Promise<BatchCandidate[]> {
+  private async collectCandidates(session: ImportSelectionSession, limit: number): Promise<{
+    candidates: BatchCandidate[]
+    directories: DirectoryDiscovery[]
+  }> {
     const candidates: BatchCandidate[] = []
+    const directories: DirectoryDiscovery[] = []
     const candidatePaths = new Set<string>()
     while (session.pendingFiles.length > 0 && candidates.length < limit) {
       const source = session.pendingFiles.shift()
@@ -280,9 +355,13 @@ export class ImportSelectionService {
         candidates.push({ sourceId: source.sourceId, path: source.canonicalPath, displayName: source.displayName })
       }
     }
-    while (session.pendingDirectories.length > 0 && candidates.length < limit) {
+    while (session.pendingDirectories.length > 0 && candidates.length < limit && directories.length < MAX_BATCH_SIZE) {
       const current = session.pendingDirectories[0]
       if (!current.handle) current.handle = await opendir(current.path)
+      if (!current.announced) {
+        directories.push({ sourceId: current.sourceId, segments: relativeSegments(current.rootPath, current.path) })
+        current.announced = true
+      }
       const entry = await current.handle.read()
       if (!entry) {
         await current.handle.close().catch(() => undefined)
@@ -296,11 +375,13 @@ export class ImportSelectionService {
       const canonicalPath = await realpath(itemPath).catch(() => '')
       if (!canonicalPath || !isInside(current.rootPath, canonicalPath)) continue
       if (linkInfo.isDirectory()) {
+        if (session.archiveRoot && isInside(session.archiveRoot, canonicalPath)) continue
         session.pendingDirectories.push({
           path: canonicalPath,
           sourceId: current.sourceId,
           rootPath: current.rootPath,
           handle: null,
+          announced: false,
         })
       } else if (linkInfo.isFile() && supportedExtensions.has(extname(entry.name).toLowerCase())) {
         if (session.emittedCanonicalPaths.has(canonicalPath) || candidatePaths.has(canonicalPath)) continue
@@ -313,7 +394,7 @@ export class ImportSelectionService {
         })
       }
     }
-    return candidates
+    return { candidates, directories }
   }
 
   private releaseSession(session: ImportSelectionSession): void {
@@ -338,6 +419,8 @@ export class ImportSelectionService {
     session.pendingDirectories = []
     session.pendingFiles = []
     session.retryCandidates = []
+    session.retryDirectories = []
+    session.lastBatch = null
     session.emittedCanonicalPaths.clear()
   }
 

@@ -1,4 +1,4 @@
-import { ipcMain, dialog } from 'electron'
+import { ipcMain, dialog, shell } from 'electron'
 import { queryAll, queryOne, run, saveDatabase, scheduleDatabaseSave, transaction, transactionAsync } from '../database'
 import { nanoid } from 'nanoid'
 import { join, extname } from 'path'
@@ -16,6 +16,7 @@ import type {
   FolderOverviewDocument,
   FolderOverviewResult,
   FolderUpdatePayload,
+  ImportFolderPlacementOptions,
   LibraryDocumentSortDirection,
   LibraryDocumentSortKey,
 } from '../../shared/types'
@@ -27,6 +28,8 @@ import {
 import { buildCumulativeFolderDocumentCounts, resolveFolderAndDescendantIds } from '../folder-scope'
 import { allowManagedFileAccessPaths } from '../file-access'
 import { importSelectionService } from '../import-selections'
+import { ensureLibraryFolder } from '../library-folder-placement'
+import { getLibraryDiskFolder } from '../library-file-sync'
 import {
   assertDocumentIdsInLibraryProject,
   captureActiveLibraryProjectId,
@@ -696,6 +699,64 @@ function collectSupportedFolderFiles(dirPath: string): FolderImportFile[] {
 }
 
 export function registerFolderIpc(): void {
+  ipcMain.handle('folders:openDisk', async (_event, folderId: string | null) => {
+    assertFolderParentAllowed(null, folderId)
+    const projectId = getActiveLibraryProjectId()
+    const { path, missingFiles } = await getLibraryDiskFolder(projectId, folderId)
+    if (getActiveLibraryProjectId() !== projectId) throw new Error('文献项目已切换，请重新打开')
+    const error = await shell.openPath(path)
+    if (error) throw new Error('无法打开磁盘上的文献夹')
+    return { missingFiles }
+  })
+  ipcMain.handle('folders:resolveImportPlacements', (
+    event, selectionId: string, grantIds: string[], options: ImportFolderPlacementOptions,
+  ): Array<[string, string]> => withLibraryProjectContext(captureActiveLibraryProjectId(options?.libraryProjectId), () => {
+    const parentId = normalizeParentId(options?.parentId)
+    assertFolderParentAllowed(null, parentId)
+    const placements = importSelectionService.getFolderPlacements(
+      event.sender.id, selectionId, grantIds, options?.includeDirectories === true, options?.directorySourceIds,
+    )
+    if (placements.length === 0) return []
+    const projectId = getActiveLibraryProjectId()
+    const resolved = new Map<string, string>()
+    const assigned: Array<[string, string]> = []
+    transaction(() => {
+      for (const placement of placements) {
+        const rootKey = placement.sourceId
+        let id = resolved.get(rootKey)
+        if (!id) {
+          const prior = queryOne<{ id: string }>(
+            'SELECT id FROM folders WHERE library_project_id = ? AND parent_id IS ? AND external_path = ? ORDER BY id LIMIT 1',
+            [projectId, parentId, placement.rootPath],
+          )
+          if (prior) {
+            id = prior.id
+          } else {
+            let name = placement.rootName
+            let suffix = 2
+            let conflict = findFolderByNameInParent(name, parentId)
+            while (conflict?.external_path && conflict.external_path !== placement.rootPath) {
+              name = `${placement.rootName} (${suffix++})`
+              conflict = findFolderByNameInParent(name, parentId)
+            }
+            id = ensureLibraryFolder(projectId, parentId, name, { externalPath: placement.rootPath }).id
+          }
+          resolved.set(rootKey, id)
+        }
+        let folderId: string = id
+        let key = rootKey
+        for (const name of placement.segments) {
+          key += `/${name}`
+          folderId = resolved.get(key) || ensureLibraryFolder(projectId, folderId, name).id
+          resolved.set(key, folderId)
+        }
+        if (placement.grantId) assigned.push([placement.grantId, folderId])
+      }
+    })
+    markFolderRelationsChanged([projectId])
+    return assigned
+  }))
+
   ipcMain.handle('folders:list', async (): Promise<Folder[]> => {
     return listFoldersWithCounts()
   })

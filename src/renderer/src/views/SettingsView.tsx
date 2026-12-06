@@ -934,7 +934,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     try {
       const next = await window.api.setMcpAgentEnabled(enabled)
       setMcpSetup(next)
-      message.success(enabled ? '已允许 AI 工具访问文献库（只读）' : '已关闭 AI 工具访问')
+      message.success(enabled ? '已允许 AI 工具检索文献和提交整理建议' : '已关闭 AI 工具访问')
     } catch (error: unknown) {
       message.error(getErrorMessage(error, '更新 AI 工具连接失败'))
     } finally {
@@ -4544,7 +4544,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             showIcon
             style={{ marginBottom: 12 }}
             message="给不会敲命令的人用"
-            description="先打开下方开关，再选择你用的 AI 客户端（Trae / Cursor / Claude / Codex 等），按该客户端的说明复制配置即可。AI 只能只读检索文献库，不能删除、改设置或读密钥。"
+            description="打开开关后，按 AI 客户端的说明复制配置。授权的客户端可以检索文献、阅读正文和提交整理建议。整理建议在「文献整理」中审核后应用。"
           />
           <Card size="small" title="允许 AI 访问本机文献库" loading={mcpBusy && !mcpSetup}>
             <Space direction="vertical" size={12} style={{ width: '100%' }}>

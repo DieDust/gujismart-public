@@ -668,7 +668,7 @@ export function registerAiIpc(): void {
       docId,
       title: options?.sessionTitle || '文献对话',
     })
-    const contextualQuestion = withConversationContext(question, session.id)
+    const contextualQuestion = options?.intent === 'find' ? question : withConversationContext(question, session.id)
     const response = withAiResponseEnvelope({
       response: await askDocumentWithEvidence(docId, contextualQuestion, options),
       taskType: 'document_qa',
@@ -700,7 +700,7 @@ export function registerAiIpc(): void {
         docId,
         title: options?.sessionTitle || '文献对话',
       })
-      const contextualQuestion = withConversationContext(question, session.id)
+      const contextualQuestion = options?.intent === 'find' ? question : withConversationContext(question, session.id)
       emitAiStream(event, requestId, 'phase', '检索证据中')
       const evidence = await buildEvidenceForQuestion(contextualQuestion, { type: 'documents', docIds: [docId] }, options)
       emitAiStream(event, requestId, 'sources', {
@@ -710,19 +710,12 @@ export function registerAiIpc(): void {
         evidenceClusters: evidence.clusters,
         warnings: evidence.warnings,
       })
-      emitAiStream(event, requestId, 'phase', evidence.emptyAnswer ? '保存历史中' : '生成回答中')
+      emitAiStream(event, requestId, 'phase', evidence.emptyAnswer ? '保存历史中' : options?.intent === 'draft' ? '根据来源起草中' : '生成回答中')
       let answer = evidence.emptyAnswer || ''
       if (!answer) {
-        try {
-          answer = await answerEvidenceStream(evidence.trimmed, evidence.clusters, evidence.plan, evidence.expandedQueries, (delta) => {
-            emitAiStream(event, requestId, 'delta', delta)
-          })
-        } catch (error) {
-          console.warn('[AI] Stream failed, falling back to non-stream answer', error)
-          const response = await askDocumentWithEvidence(docId, contextualQuestion, options)
-          answer = response.answer
-          emitAiStream(event, requestId, 'delta', answer)
-        }
+        answer = await answerEvidenceStream(evidence.trimmed, evidence.clusters, evidence.plan, evidence.expandedQueries, (delta) => {
+          emitAiStream(event, requestId, 'delta', delta)
+        }, options?.intent)
       } else {
         emitAiStream(event, requestId, 'delta', answer)
       }
@@ -765,7 +758,7 @@ export function registerAiIpc(): void {
       title: options?.sessionTitle || '全库对话',
       scope,
     })
-    const contextualQuestion = withConversationContext(question, session.id)
+    const contextualQuestion = options?.intent === 'find' ? question : withConversationContext(question, session.id)
     const response = withAiResponseEnvelope({
       response: await askWithEvidence(contextualQuestion, scope, options),
       taskType: 'library_qa',
@@ -796,7 +789,7 @@ export function registerAiIpc(): void {
         title: options?.sessionTitle || '全库对话',
         scope,
       })
-      const contextualQuestion = withConversationContext(question, session.id)
+      const contextualQuestion = options?.intent === 'find' ? question : withConversationContext(question, session.id)
       emitAiStream(event, requestId, 'phase', '检索证据中')
       const evidence = await buildEvidenceForQuestion(contextualQuestion, scope, options)
       emitAiStream(event, requestId, 'sources', {
@@ -806,19 +799,12 @@ export function registerAiIpc(): void {
         evidenceClusters: evidence.clusters,
         warnings: evidence.warnings,
       })
-      emitAiStream(event, requestId, 'phase', evidence.emptyAnswer ? '保存历史中' : '生成回答中')
+      emitAiStream(event, requestId, 'phase', evidence.emptyAnswer ? '保存历史中' : options?.intent === 'draft' ? '根据来源起草中' : '生成回答中')
       let answer = evidence.emptyAnswer || ''
       if (!answer) {
-        try {
-          answer = await answerEvidenceStream(evidence.trimmed, evidence.clusters, evidence.plan, evidence.expandedQueries, (delta) => {
-            emitAiStream(event, requestId, 'delta', delta)
-          })
-        } catch (error) {
-          console.warn('[AI] Stream failed, falling back to non-stream answer', error)
-          const response = await askWithEvidence(contextualQuestion, scope, options)
-          answer = response.answer
-          emitAiStream(event, requestId, 'delta', answer)
-        }
+        answer = await answerEvidenceStream(evidence.trimmed, evidence.clusters, evidence.plan, evidence.expandedQueries, (delta) => {
+          emitAiStream(event, requestId, 'delta', delta)
+        }, options?.intent)
       } else {
         emitAiStream(event, requestId, 'delta', answer)
       }

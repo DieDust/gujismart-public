@@ -1,5 +1,13 @@
 import type { ImportSelectionBatchItem } from '@shared/types'
 
+const RELATIVE_PATH_LABEL = 'relative:'
+
+export function getImportItemLabel(item: ImportSelectionBatchItem): string {
+  return item.relativeDisplayPath
+    ? RELATIVE_PATH_LABEL + item.relativeDisplayPath.trim().replace(/\\/g, '/').toLocaleLowerCase()
+    : item.displayName
+}
+
 function normalizeLabel(value: string): string {
   const normalizedPath = value.trim().replace(/\\/g, '/')
   return (normalizedPath.split('/').pop() || normalizedPath).toLocaleLowerCase()
@@ -28,7 +36,15 @@ export function matchReauthorizedItems(
   items: ImportSelectionBatchItem[],
 ): { matchedItems: ImportSelectionBatchItem[]; remainingLabels: string[] } {
   const remainingLabels = [...requiredLabels]
-  const matchedItems = items.filter((item) => consumeLabel(remainingLabels, item.displayName))
+  const matchedItems = items.filter((item) => {
+    const exactIndex = item.relativeDisplayPath ? remainingLabels.indexOf(getImportItemLabel(item)) : -1
+    const index = exactIndex >= 0 ? exactIndex : remainingLabels.findIndex((label) => (
+      !label.startsWith(RELATIVE_PATH_LABEL) && normalizeLabel(label) === normalizeLabel(item.displayName)
+    ))
+    if (index < 0) return false
+    remainingLabels.splice(index, 1)
+    return true
+  })
   return { matchedItems, remainingLabels }
 }
 

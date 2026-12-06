@@ -1,5 +1,5 @@
 /**
- * Read-only library tools for headless MCP / AI agents.
+ * Library research and reviewable organization tools for headless MCP / AI agents.
  * Reuses the same search and list services as the desktop UI.
  * Never returns API keys or arbitrary filesystem contents.
  *
@@ -12,6 +12,7 @@ import type {
   ListDocumentOptions,
   SearchOptions,
   StableReaderLocator,
+  LibraryOrganizationValues,
 } from '../../shared/types'
 import { resolveCanonicalPageContent } from '../canonical-content'
 import { queryAll, queryOne } from '../database'
@@ -20,6 +21,10 @@ import { resolveSearchEvidence } from '../search-evidence-resolver'
 import { querySearchV2 } from '../semantic-search'
 import { getEmbeddingIndexStats, vectorSearch } from '../embedding-index'
 import { getActiveLibraryProjectId } from '../library-projects'
+import {
+  ORGANIZATION_FIELDS, ORGANIZATION_PAGE_SIZE, getLibraryOrganizationContext, organizationFields, organizationFileName,
+  organizationFolderMode, saveLibraryOrganizationDraft,
+} from '../library-organizer'
 import { VECTOR_SEARCH_MAX_LIMIT } from '../../shared/vector-search'
 import { getKnowledgeGraphData, getKnowledgeGraphEvidence, listKnowledgeGraphSources } from '../knowledge-graph'
 import { buildKnowledgeGraph, filterResearchGraph, normalizeKnowledgeGraphConfigs } from '../../shared/research-graph'
@@ -99,6 +104,7 @@ export interface McpToolDefinition {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+  annotations?: { readOnlyHint: boolean; destructiveHint: boolean }
 }
 
 const DETAIL_PROP = {
@@ -111,6 +117,38 @@ const DETAIL_PROP = {
 } as const
 
 export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
+  {
+    name: 'list_library_organization_context',
+    description: 'List existing logical folder paths and tags in the active project. Use these names before proposing organization. Paths are arrays of folder names.',
+    inputSchema: { type: 'object', properties: { offset: { type: 'integer', minimum: 0 } }, additionalProperties: false },
+  },
+  {
+    name: 'submit_library_organization',
+    description: 'Save a proposed set of title, filename, folder and tag changes for review in the desktop app. Use document IDs from the active project. Ask the user which fields and folder operation to use. The user applies the draft in 文献整理. Tags are additive; move replaces other folder memberships within this project.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fields: { type: 'array', items: { type: 'string', enum: ORGANIZATION_FIELDS }, minItems: 1 },
+        folderMode: { type: 'string', enum: ['add', 'move'], default: 'add' },
+        changes: {
+          type: 'array', minItems: 1, maxItems: ORGANIZATION_PAGE_SIZE,
+          items: {
+            type: 'object', required: ['docId'], additionalProperties: false,
+            properties: {
+              docId: { type: 'string' },
+              title: { type: 'string', maxLength: 300 },
+              fileName: { type: 'string', maxLength: 200, description: 'File name stem; the original extension is preserved.' },
+              folderPath: { type: 'array', items: { type: 'string', maxLength: 96 }, minItems: 1, maxItems: 12 },
+              tags: { type: 'array', items: { type: 'string', maxLength: 60 }, maxItems: 20 },
+            },
+          },
+        },
+      },
+      required: ['fields', 'changes'],
+      additionalProperties: false,
+    },
+  },
   {
     name: 'knowledge_graph_sources',
     description: 'List research datasets and field schemas available to the knowledge graph in the active library project. Read-only; no AI calls or vector rebuild.',
@@ -345,6 +383,24 @@ export async function callLibraryTool(
   const input = args && typeof args === 'object' ? args : {}
 
   switch (name) {
+    case 'list_library_organization_context': {
+      const offset = Number(input.offset ?? 0)
+      if (!Number.isSafeInteger(offset) || offset < 0) return toolError('invalid_args', 'offset must be a non-negative integer')
+      return { ok: true, ...getLibraryOrganizationContext(getActiveLibraryProjectId(), offset) }
+    }
+    case 'submit_library_organization': {
+      try {
+        const fields = organizationFields(input.fields)
+        const folderMode = organizationFolderMode(input.folderMode ?? 'add')
+        if (!Array.isArray(input.changes) || !input.changes.length) return toolError('invalid_args', 'changes must be a non-empty array')
+        const draft = await saveLibraryOrganizationDraft(
+          getActiveLibraryProjectId(), 'mcp', folderMode, fields, input.changes as Array<LibraryOrganizationValues & { docId: string }>,
+        )
+        return { ok: true, id: draft?.id ?? null, status: draft ? 'pending_review' : 'no_changes', count: draft?.changes.length ?? 0 }
+      } catch (error) {
+        return toolError('invalid_organization_draft', error instanceof Error ? error.message : String(error))
+      }
+    }
     case 'knowledge_graph_sources':
       return { ok: true, sources: listKnowledgeGraphSources().map((source) => ({
         id: source.id, name: source.name, researchProjectId: source.project_id, fields: source.fieldSchema, recordCount: source.record_count,
@@ -470,13 +526,9 @@ export async function callLibraryTool(
       if (!docId) return toolError('invalid_args', 'docId is required')
       const libraryProjectId = getActiveLibraryProjectId()
       const doc = queryOne<Record<string, unknown>>(
-        `SELECT * FROM documents
-         WHERE id = ?
-           AND EXISTS (
-             SELECT 1 FROM library_project_documents project_scope
-             WHERE project_scope.document_id = documents.id
-               AND project_scope.project_id = ?
-           )`,
+        `SELECT documents.*, project_scope.archive_name FROM documents
+         JOIN library_project_documents project_scope ON project_scope.document_id = documents.id
+         WHERE documents.id = ? AND project_scope.project_id = ?`,
         [docId, libraryProjectId],
       )
       if (!doc) return toolError('not_found', `Document not found: ${docId}`)
@@ -508,6 +560,10 @@ export async function callLibraryTool(
       const sanitized = sanitizeDocListItem(doc)
       const document: Record<string, unknown> = {
         ...sanitized,
+        fileName: organizationFileName({
+          file_path: typeof doc.file_path === 'string' ? doc.file_path : null,
+          archive_name: typeof doc.archive_name === 'string' ? doc.archive_name : null,
+        }),
         pageCount,
         pagesWithText,
         tags: tags.map((tag) => ({

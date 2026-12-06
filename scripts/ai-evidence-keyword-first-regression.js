@@ -22,7 +22,8 @@ function assertNotIncludes(source, needle, label) {
 
 assertIncludes(evidenceQa, 'const { plan, warnings: planWarnings } = await buildEvidencePlan(trimmed, docIds)', 'evidence QA should plan keywords using the selected scope before reading evidence')
 assertIncludes(evidenceQa, 'addSemanticEvidence(trimmed, docIds, searchEvidence(trimmed, plan, docIds, options))', 'hybrid QA preserves keyword retrieval before adding scoped semantic candidates')
-assertIncludes(evidenceQa, 'const pages = getPageWindow(docId, pageNum, radius, anchors)', 'evidence QA should read page windows around keyword hits')
+assertIncludes(evidenceQa, 'const pages = getPageWindow(docId, pageNum, items.length, anchors)', 'evidence QA should read page windows around keyword hits')
+assertIncludes(evidenceQa, 'const pages = listCanonicalPageWindow(', 'evidence QA must read active OCR and saved proofreading, including externalized text')
 assertIncludes(evidenceQa, 'getCachedDocumentBrief(docId)', 'query refinement may use cached metadata only')
 assertIncludes(evidenceQa, 'autoReindex: false', 'AI evidence search should not trigger background reindex')
 assertIncludes(evidenceQa, 'diversifyByDocument', 'evidence QA should diversify search hits across documents')
@@ -42,8 +43,8 @@ assertNotIncludes(evidenceQa, 'resolveOverviewDocumentIds(', 'evidence QA must n
 assertNotIncludes(evidenceQa, 'selectOverviewPages(', 'evidence QA must not sample whole documents for overview')
 assertNotIncludes(evidenceQa, 'isOverviewQuestion(', 'evidence QA must not branch into overview mode from broad questions')
 
-assertIncludes(aiPanel, '不会通篇阅读', 'library quick prompt should forbid full reading')
-assertIncludes(aiPanel, '关键词命中的原文页及前后文本', 'library quick prompt should describe keyword-hit page windows')
+assertIncludes(aiPanel, '优先读取命中的原文页及邻页', 'library quick prompt should describe keyword-hit page windows')
+assertIncludes(aiPanel, '搜索本地文库', 'the finder should disclose its local-library scope')
 
 if (packageJson.scripts['check:ai-evidence-keyword-first'] !== 'node scripts/ai-evidence-keyword-first-regression.js && node scripts/evidence-selection-regression.js && npm run test:evidence-qa') {
   fail('package.json is missing check:ai-evidence-keyword-first')

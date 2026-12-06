@@ -23,6 +23,7 @@ import {
   ReadOutlined,
   ReloadOutlined,
   RobotOutlined,
+  PartitionOutlined,
   StarFilled,
   StarOutlined,
   TagOutlined,
@@ -60,6 +61,7 @@ import { ensurePdfPageImagesForOcr as ensureOcrPageImages } from '../utils/ocrPa
 import { useDocumentStore } from '../stores/useDocumentStore'
 import { useFolderStore } from '../stores/useFolderStore'
 import AiSynthesisModal from '../components/AiSynthesisModal'
+import LibraryOrganizerModal from '../components/LibraryOrganizerModal'
 import MetadataEditor from '../components/MetadataEditor'
 import { hasShortcutBlockingOverlay, isEditableShortcutTarget, loadShortcutSettings, SHORTCUTS_CHANGED_EVENT, shortcutMatches, type ShortcutMap } from '../utils/shortcuts'
 import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
@@ -69,7 +71,7 @@ import { buildOcrActivitySummary } from '../utils/ocrActivitySummary'
 import { buildFolderTree, collectFolderDescendantIds, flattenVisibleFolders, isFolderDescendant, type FolderTreeNode } from '../utils/folders'
 import { buildDocumentFolderMenuItems } from '../utils/documentFolderMenu'
 import { getErrorMessage } from '@shared/errors'
-import { getPendingImportDisplayLabels, matchReauthorizedItems, matchReauthorizedSources, transitionAuthorizationJobs } from '../utils/importQueueReauthorization'
+import { getImportItemLabel, getPendingImportDisplayLabels, matchReauthorizedItems, matchReauthorizedSources, transitionAuthorizationJobs } from '../utils/importQueueReauthorization'
 import type { BackgroundTaskProgressEvent, BatchOcrOptions, BookTranslationOptions, DocumentDetail, DocumentExportFormat, DocumentExportOptions, DocumentHealthIssue, DocumentHealthReport, DocumentHealthRow, DocumentListItem, DocumentUpdatePayload, EmbeddingProgressEvent, ExportPageNumberMode, Folder, ImportDocumentResult, ImportSelection, LibraryAiOpenPayload, LibraryAiTab, LibraryDocumentSearchField, LibraryDocumentSortDirection, LibraryDocumentSortKey, LibraryEmbeddingFilter, LibraryFilter, LibraryFolderCounts, LibraryHealthFilterType, LibraryImportQueueJobSnapshotV2, LibraryImportQueueState, LibraryProject, LibrarySmartViewCountKey, LibraryStateCache, ListDocumentOptions, LlmProviderProfile, MetadataStatus, OcrEngine, OcrProgressEvent, OpenDocumentTarget, ReadStatus, Tag as SharedTag } from '@shared/types'
 import { IMPORT_STATUS_MAP, METADATA_STATUS_MAP, OCR_STATUS_MAP, READ_STATUS_MAP } from '@shared/types'
 import { HISTORY_DOC_TYPE_ICON_MAP, normalizeHistoryDocType } from '@shared/history-citation'
@@ -533,8 +535,6 @@ type ImportQueueJob = {
   remainingAuthorizationLabels?: string[]
   authorizationHasUndiscoveredSources?: boolean
   allowedReauthorizationSourceIds?: Set<string>
-  directorySourceIds?: Set<string>
-  sourceFolderIds?: Map<string, string>
   folderId?: string | null
   folderAssignments?: Map<string, string>
   engine: OcrEngine
@@ -3453,6 +3453,7 @@ export default function LibraryView({
   const [activeVisionOcrProfileId, setActiveVisionOcrProfileId] = useState('')
   const [batchMode, setBatchMode] = useState(false)
   const [showSynthesisModal, setShowSynthesisModal] = useState(false)
+  const [showOrganizer, setShowOrganizer] = useState(false)
   const [metadataEditorVisible, setMetadataEditorVisible] = useState(false)
   const [editingDoc, setEditingDoc] = useState<Pick<DocumentDetail, 'id' | 'title' | 'author' | 'doc_type' | 'metadata'> | null>(null)
   const [taggingDocId, setTaggingDocId] = useState<string | null>(null)
@@ -6429,35 +6430,21 @@ export default function LibraryView({
         const pdfPreviewQueue: PdfPreviewQueueItem[] = []
         const deferredPdfPreviewQueue: PdfPreviewQueueItem[] = []
         const autoOcrItems: Array<{ docId: string; sourceOrder: number; sourceType: string | null }> = []
-        const folderAssociationMap = new Map<string, string[]>()
-        const queueFolderAssociation = (docId: string, targetFolderId: string | null) => {
-          if (!docId || !targetFolderId) return
-          const current = folderAssociationMap.get(targetFolderId) || []
-          current.push(docId)
-          folderAssociationMap.set(targetFolderId, current)
-        }
-
         for (const item of queuedResults) {
           const { result, grantId, fileIndex } = item
           if (!result.success) {
             failedResults.push(result)
             continue
           }
-          const targetFolderId = (grantId && folderAssignments?.get(grantId)) || folderId || null
-
           if (result.sourceType === 'restored-pdf') {
             restoredDuplicateCount += 1
-            queueFolderAssociation(result.id, targetFolderId)
             continue
           }
 
           if (result.sourceType === 'duplicate-pdf') {
             skippedDuplicateCount += 1
-            queueFolderAssociation(result.id, targetFolderId)
             continue
           }
-
-          queueFolderAssociation(result.id, targetFolderId)
 
           if (!grantId) continue
 
@@ -6509,20 +6496,6 @@ export default function LibraryView({
           }
         }
 
-        for (const [targetFolderId, docIds] of folderAssociationMap.entries()) {
-          const uniqueDocIds = Array.from(new Set(docIds))
-          const associationBatches = chunkArray(uniqueDocIds, importBatchSize)
-          for (let batchIndex = 0; batchIndex < associationBatches.length; batchIndex += 1) {
-            try {
-              setImportProgressText(`正在写入文件夹归属 ${batchIndex + 1}/${associationBatches.length}`)
-              await window.api.addDocumentsToFolder(associationBatches[batchIndex], targetFolderId, libraryProjectId)
-            } catch (error) {
-              console.error('加入导入文件夹失败', error)
-            }
-            await delay(0)
-          }
-        }
-
         return { pdfPreviewQueue, deferredPdfPreviewQueue, autoOcrItems }
       }
 
@@ -6536,7 +6509,12 @@ export default function LibraryView({
         const batchQueuedResults: ImportBatchQueueResult[] = []
 
         try {
-          const batchResults = await window.api.importDocuments(batch, { ocrEngine: engine, libraryProjectId })
+          const batchFolders: Array<[string, string]> = []
+          for (const grantId of batch) {
+            const target = folderAssignments?.get(grantId) || folderId
+            if (target) batchFolders.push([grantId, target])
+          }
+          const batchResults = await window.api.importDocuments(batch, { ocrEngine: engine, libraryProjectId, folderAssignments: batchFolders })
           batchResults.forEach((result, resultIndex) => {
             batchQueuedResults.push({
               result,
@@ -6672,20 +6650,15 @@ export default function LibraryView({
       items = matched.matchedItems
       job.remainingAuthorizationLabels = matched.remainingLabels
     }
-    const acceptedDirectorySourceIds = [...new Set(items.map((item) => item.sourceId))]
-      .filter((sourceId) => job.directorySourceIds?.has(sourceId) && !job.sourceFolderIds?.has(sourceId))
-    for (const sourceId of acceptedDirectorySourceIds) {
-      const folder = await window.api.createFolderFromImportSource(job.selectionId, sourceId, job.folderId || null)
-      if (folder?.id) {
-        if (!job.sourceFolderIds) job.sourceFolderIds = new Map()
-        job.sourceFolderIds.set(sourceId, folder.id)
-      }
-    }
-    job.filePaths = items.map((item) => item.grantId)
-    job.displayNames = new Map(items.map((item) => [item.grantId, item.displayName]))
-    job.folderAssignments = new Map(items
-      .map((item) => [item.grantId, job.sourceFolderIds?.get(item.sourceId)] as const)
-      .filter((entry): entry is readonly [string, string] => Boolean(entry[1])))
+    const grantIds = items.map((item) => item.grantId)
+    job.folderAssignments = new Map(await window.api.resolveImportFolderPlacements(job.selectionId, grantIds, {
+      parentId: job.folderId,
+      libraryProjectId: job.libraryProjectId,
+      includeDirectories: job.authorizationHasUndiscoveredSources === true || !job.remainingAuthorizationLabels,
+      directorySourceIds: job.allowedReauthorizationSourceIds && [...job.allowedReauthorizationSourceIds],
+    }))
+    job.filePaths = grantIds
+    job.displayNames = new Map(items.map((item) => [item.grantId, getImportItemLabel(item)]))
     job.nextCursor = batchResult.value.nextCursor
     job.selectionDone = batchResult.value.done
     if (batchResult.value.done) await window.api.releaseImportSelection(job.selectionId)
@@ -6781,12 +6754,10 @@ export default function LibraryView({
       nextCursor?: string | null
       selectionDone?: boolean
       sourceLabels?: string[]
-      sourceFolderIds?: Map<string, string>
       displayNames?: Map<string, string>
       remainingAuthorizationLabels?: string[]
       authorizationHasUndiscoveredSources?: boolean
       allowedReauthorizationSourceIds?: Set<string>
-      directorySourceIds?: Set<string>
       jobId?: number
       libraryProjectId?: string
     },
@@ -6832,12 +6803,10 @@ export default function LibraryView({
       nextCursor: options?.nextCursor ?? null,
       selectionDone: options?.selectionDone ?? true,
       sourceLabels: options?.sourceLabels || [],
-      sourceFolderIds: options?.sourceFolderIds,
       displayNames: options?.displayNames,
       remainingAuthorizationLabels: options?.remainingAuthorizationLabels,
       authorizationHasUndiscoveredSources: options?.authorizationHasUndiscoveredSources,
       allowedReauthorizationSourceIds: options?.allowedReauthorizationSourceIds,
-      directorySourceIds: options?.directorySourceIds,
       folderId,
       folderAssignments: nextAssignments,
       engine: options?.engine || importOcrEngine,
@@ -6904,8 +6873,6 @@ export default function LibraryView({
         ? matchReauthorizedSources(reauthorizationJob.sourceLabels, selection.sources)
         : { allowedSourceIds: new Set(selection.sources.map((source) => source.sourceId)), remainingLabels: [] }
       : null
-    const sourceFolderIds = new Map<string, string>()
-    const directorySourceIds = new Set(selection.sources.filter((source) => source.isDirectory).map((source) => source.sourceId))
     const importBatchSize = await getConfiguredImportBatchSize()
     const batchResult = await window.api.readImportSelectionBatch(selection.selectionId, null, importBatchSize)
     if (!batchResult.ok) {
@@ -6924,21 +6891,13 @@ export default function LibraryView({
       items = matched.matchedItems
       remainingAuthorizationLabels = matched.remainingLabels
     }
-    const acceptedDirectorySourceIds = [...new Set(items.map((item) => item.sourceId))]
-      .filter((sourceId) => directorySourceIds.has(sourceId))
-    for (const sourceId of acceptedDirectorySourceIds) {
-      const folder = await window.api.createFolderFromImportSource(
-        selection.selectionId,
-        sourceId,
-        targetFolderId || null,
-        reauthorizationJob?.libraryProjectId || activeLibraryProjectId,
-      )
-      if (folder?.id) sourceFolderIds.set(sourceId, folder.id)
-    }
     const grantIds = items.map((item) => item.grantId)
-    const folderAssignments = new Map(items
-      .map((item) => [item.grantId, sourceFolderIds.get(item.sourceId)] as const)
-      .filter((entry): entry is readonly [string, string] => Boolean(entry[1])))
+    const folderAssignments = new Map(await window.api.resolveImportFolderPlacements(selection.selectionId, grantIds, {
+      parentId: targetFolderId,
+      libraryProjectId: reauthorizationJob?.libraryProjectId || activeLibraryProjectId,
+      includeDirectories: !reauthorizationJob || Boolean(sourceMatch),
+      directorySourceIds: sourceMatch ? [...sourceMatch.allowedSourceIds] : undefined,
+    }))
     const itemReauthorizationSatisfied = Boolean(
       reauthorizationJob
       && !sourceMatch
@@ -6946,7 +6905,8 @@ export default function LibraryView({
     )
     const effectiveSelectionDone = batchResult.value.done || itemReauthorizationSatisfied
     if (grantIds.length === 0 && batchResult.value.done && !reauthorizationJob) {
-      message.info('没有找到可导入的文件')
+      await loadBaseData()
+      message.info('未找到支持的文件，所选目录结构已保留')
       return false
     }
     const replacementEstablished = enqueueImportJob(grantIds, targetFolderId || null, folderAssignments, {
@@ -6954,13 +6914,11 @@ export default function LibraryView({
       nextCursor: effectiveSelectionDone ? null : batchResult.value.nextCursor,
       selectionDone: effectiveSelectionDone,
       sourceLabels: selection.sources.map((source) => source.displayName),
-      sourceFolderIds,
-      displayNames: new Map(items.map((item) => [item.grantId, item.displayName])),
+      displayNames: new Map(items.map((item) => [item.grantId, getImportItemLabel(item)])),
       engine: reauthorizationJob?.engine,
       remainingAuthorizationLabels,
       authorizationHasUndiscoveredSources: reauthorizationJob?.hasUndiscoveredSources,
       allowedReauthorizationSourceIds: sourceMatch?.allowedSourceIds,
-      directorySourceIds,
       jobId: reauthorizationJob?.id,
       libraryProjectId: reauthorizationJob?.libraryProjectId || activeLibraryProjectId,
     })
@@ -8836,6 +8794,7 @@ export default function LibraryView({
           </div>
 
           <div className="library-toolbar-right">
+            <Button size="small" icon={<PartitionOutlined />} onClick={() => setShowOrganizer(true)}>文献整理</Button>
             <Segmented
               size="small"
               value={viewMode}
@@ -9172,6 +9131,15 @@ export default function LibraryView({
         onOpenDocument={onSelectDoc}
         onClose={() => setShowSynthesisModal(false)}
       />
+      {showOrganizer ? (
+        <LibraryOrganizerModal
+          selectedIds={selectedIds}
+          folderId={getFilterScopeFolderId(filter) === UNFILED_FOLDER_ID ? null : getFilterScopeFolderId(filter)}
+          folderName={folders.find((folder) => folder.id === getFilterScopeFolderId(filter))?.name}
+          unfiled={getFilterScopeFolderId(filter) === UNFILED_FOLDER_ID}
+          onClose={() => setShowOrganizer(false)}
+        />
+      ) : null}
 
       <Modal
         title={editingFolder ? '重命名文件夹' : '新建文件夹'}

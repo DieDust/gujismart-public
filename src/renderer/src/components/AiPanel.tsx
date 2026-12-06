@@ -34,7 +34,7 @@ import {
   TagOutlined,
 } from '@ant-design/icons'
 import type { AiChatSession, AiChatTurn, AiQuestionResponse, AiResearchDataset, AiResearchEvidencePack, AiResearchPlan, AiResearchRecord, AiResearchRetrievalStats, AiResearchTask, AiResearchTaskStep, AiStreamEvent, AiSynthesisResult, AiSynthesisTemplate, AiTaskType, LibraryAiScope, LibraryAiScopePreview, LibraryAiTab, OpenDocumentTarget, ResearchProject, SearchHit, SearchHitLocator } from '@shared/types'
-import type { EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource, LibraryAiScopeDocumentPage } from '@shared/types'
+import type { AiEvidenceIntent, EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource, LibraryAiScopeDocumentPage } from '@shared/types'
 import AiMarkdown, { sourceToTarget } from './AiMarkdown'
 import LlmProfileSelector from './LlmProfileSelector'
 import { getErrorMessage } from '@shared/errors'
@@ -349,7 +349,7 @@ const AiTurn = memo(function AiTurn({ item, onOpenDocument, onSaveAiSourceAsNote
                     size="small"
                     onClick={() => onOpenDocument?.(sourceToTarget(source, item.sources, index, item.prompt))}
                   >
-                    [{index + 1}] {source.doc_title || '原文'} · {source.page_num || '?'}页
+                    [{index + 1}] {source.doc_title || '原文'} · {source.page_num ? `第 ${source.page_num} 页` : '题录'}
                   </Button>
                 </Tooltip>
               ))}
@@ -368,7 +368,7 @@ const AiTurn = memo(function AiTurn({ item, onOpenDocument, onSaveAiSourceAsNote
                   label: `来源（${item.sources.length} 条）`,
                   children: (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {item.sources.slice(0, 6).map((source, index) => (
+                      {item.sources.map((source, index) => (
                         <div
                           key={`${item.id}-${source.doc_id}-${source.page_num}-${index}`}
                           style={{
@@ -399,7 +399,7 @@ const AiTurn = memo(function AiTurn({ item, onOpenDocument, onSaveAiSourceAsNote
                               <BookOutlined style={{ color: 'var(--gs-gold)' }} />
                               <span>{source.doc_title}</span>
                             </button>
-                            <Tag color="blue" style={{ margin: 0 }}>第 {source.page_num || '?'} 页</Tag>
+                            <Tag color="blue" style={{ margin: 0 }}>{source.page_num ? `第 ${source.page_num} 页` : '题录'}</Tag>
                             {source.matched_query ? <Tag style={{ margin: 0 }}>{source.matched_query}</Tag> : null}
                             <Button size="small" type="link" onClick={() => onSaveAiSourceAsNote(item, source)}>
                               保存摘录
@@ -419,6 +419,11 @@ const AiTurn = memo(function AiTurn({ item, onOpenDocument, onSaveAiSourceAsNote
 
           <div className="chat-timestamp">
             {new Date(item.created_at).toLocaleString()}
+            {item.result && !item.streaming ? (
+              <Button size="small" type="text" icon={<CopyOutlined />} onClick={() => {
+                void navigator.clipboard.writeText(item.result).then(() => message.success('已复制正文')).catch(() => message.error('无法复制正文'))
+              }}>复制正文</Button>
+            ) : null}
           </div>
         </div>
       </div>
@@ -442,6 +447,8 @@ export default function AiPanel({
   const [loading, setLoading] = useState(false)
   const [history, setHistory] = useState<AiHistoryItem[]>([])
   const [question, setQuestion] = useState(initialQuestion)
+  const [evidenceIntent, setEvidenceIntent] = useState<AiEvidenceIntent | 'auto'>('auto')
+  const submittingPrompt = useRef(false)
   const [summaryLength, setSummaryLength] = useState('200字左右')
   const [scope, setScope] = useState<LibraryAiScope>(normalizeScope(initialScope))
   const [scopeLabelOverride, setScopeLabelOverride] = useState(initialScopeLabel || '')
@@ -820,7 +827,8 @@ export default function AiPanel({
   }
 
   const runDocumentTask = async (taskType: DocumentTaskType, options?: Record<string, unknown>) => {
-    if (!documentId || !hasDocumentText) {
+    const intent = options?.intent === 'find' || options?.intent === 'draft' ? options.intent : 'question'
+    if (!documentId || (!hasDocumentText && intent !== 'find')) {
       message.info('当前文献还没有可用文本，请先完成 OCR。')
       return
     }
@@ -843,7 +851,7 @@ export default function AiPanel({
           phase: '检索证据中',
         }])
         setQuestion('')
-        await window.api.askDocumentAiStream(documentId, askedQuestion, { limit: 12, sessionId: activeSessionId, requestId })
+        await window.api.askDocumentAiStream(documentId, askedQuestion, { limit: 12, sessionId: activeSessionId, requestId, intent })
         return
       }
 
@@ -873,7 +881,7 @@ export default function AiPanel({
     }
   }
 
-  const runLibraryQuestion = async (prompt?: string) => {
+  const runLibraryQuestion = async (prompt?: string, intent: AiEvidenceIntent = 'question') => {
     const nextQuestion = (prompt ?? question).trim()
     if (!nextQuestion) {
       message.info('请输入问题')
@@ -896,7 +904,7 @@ export default function AiPanel({
         phase: '检索证据中',
       }])
       setQuestion('')
-      await window.api.runScopedLibraryAiStream(nextQuestion, scope, { limit: 12, sessionId: activeSessionId, requestId })
+      await window.api.runScopedLibraryAiStream(nextQuestion, scope, { limit: 12, sessionId: activeSessionId, requestId, intent })
     } catch (error: unknown) {
       const errorMessage = getErrorMessage(error, '全库 AI 问答失败')
       console.error(error)
@@ -1171,20 +1179,28 @@ export default function AiPanel({
   }
 
   const handleUnifiedPromptSubmit = async () => {
+    if (submittingPrompt.current || loading || researchPlanning || researchPreviewLoading || researchRunning) return
     const nextQuestion = question.trim()
     if (!nextQuestion) {
       message.info('请输入问题或研究任务')
       return
     }
-    if (activeTab === 'research' || isResearchExtractionPrompt(nextQuestion)) {
-      await runResearchEndToEnd(nextQuestion)
-      return
+    submittingPrompt.current = true
+    try {
+      if (activeTab === 'research' || (evidenceIntent === 'auto' && isResearchExtractionPrompt(nextQuestion))) {
+        await runResearchEndToEnd(nextQuestion)
+        return
+      }
+      const intent = evidenceIntent === 'auto' ? 'question' : evidenceIntent
+      setActiveTab('qa')
+      if (mode === 'document') {
+        await runDocumentTask('qa', { question: nextQuestion, intent })
+        return
+      }
+      await runLibraryQuestion(nextQuestion, intent)
+    } finally {
+      submittingPrompt.current = false
     }
-    if (mode === 'document') {
-      await runDocumentTask('qa', { question: nextQuestion })
-      return
-    }
-    await runLibraryQuestion(nextQuestion)
   }
 
   const runResearchTask = async (options: ResearchRunOptions = {}) => {
@@ -1801,7 +1817,13 @@ export default function AiPanel({
       ),
     }))
     : [{ key: 'empty', disabled: true, label: '暂无历史对话' }]
-  const unifiedPromptIsResearch = activeTab === 'research' || isResearchExtractionPrompt(question)
+  const unifiedPromptIsResearch = activeTab === 'research' || (evidenceIntent === 'auto' && isResearchExtractionPrompt(question))
+  const actionLabel = unifiedPromptIsResearch ? '开始完整分析' : evidenceIntent === 'find' ? '查找' : evidenceIntent === 'draft' ? '生成初稿' : '开始提问'
+  const actionPlaceholder = evidenceIntent === 'find'
+    ? '输入人名、地名、书名或关键词，例如 晚清学堂'
+    : evidenceIntent === 'draft'
+      ? '写明主题、体裁和篇幅，例如 根据所选文献起草一段 400 字的研究背景'
+      : '围绕当前资料提问'
 
   return (
     <div
@@ -2088,6 +2110,22 @@ export default function AiPanel({
       </div>
 
       <div className="ai-chat-input-wrapper">
+        {activeTab !== 'research' ? (
+          <Select
+            aria-label="AI 任务"
+            size="small"
+            style={{ width: 134, marginBottom: 8 }}
+            value={evidenceIntent}
+            onChange={setEvidenceIntent}
+            disabled={loading}
+            options={[
+              { value: 'auto', label: '自动判断' },
+              { value: 'question', label: '文献问答' },
+              { value: 'find', label: '查找资料' },
+              { value: 'draft', label: '按来源起草' },
+            ]}
+          />
+        ) : null}
         {mode === 'document' && activeTab !== 'research' ? (
           <div className="ai-quick-actions">
             <Space.Compact style={{ flexShrink: 0 }}>
@@ -2130,8 +2168,8 @@ export default function AiPanel({
               </div>
             ) : null}
             <Input.Search
-              placeholder={selectedText.trim() ? '围绕选中文字提问，或输入要抽取的数据...' : '基于当前文献提问，或输入要抽取/统计的目标...'}
-              enterButton={<Button icon={unifiedPromptIsResearch ? <RobotOutlined /> : <SendOutlined />} type="primary">{unifiedPromptIsResearch ? '开始完整分析' : undefined}</Button>}
+              placeholder={activeTab === 'research' ? '输入要提取或统计的内容' : actionPlaceholder}
+              enterButton={<Button icon={unifiedPromptIsResearch ? <RobotOutlined /> : <SendOutlined />} type="primary">{actionLabel}</Button>}
               size="large"
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
@@ -2148,11 +2186,11 @@ export default function AiPanel({
           <Space direction="vertical" style={{ width: '100%' }} size={10}>
             <TextArea
               rows={3}
-              placeholder="面向当前范围提问，或直接写研究任务，例如：统计这些文献里某类问题的时间、地点、人物和变化规律。"
+              placeholder={activeTab === 'research' ? '输入要提取或统计的内容' : actionPlaceholder}
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
               onPressEnter={(event) => {
-                if (event.shiftKey) return
+                if (event.shiftKey || event.nativeEvent.isComposing) return
                 event.preventDefault()
                 if (question.trim()) {
                   void handleUnifiedPromptSubmit()
@@ -2165,7 +2203,7 @@ export default function AiPanel({
                   当前范围：{scopeLabel}
                 </Text>
                 <div style={{ color: 'var(--gs-text-tertiary)', fontSize: 12, marginTop: 2 }}>
-                  优先读取关键词命中的原文页及前后文本，不会通篇阅读。
+                  {activeTab !== 'research' && evidenceIntent === 'find' ? '搜索本地文库' : '优先读取命中的原文页及邻页'}
                 </div>
               </div>
               <Button
@@ -2174,7 +2212,7 @@ export default function AiPanel({
                 loading={loading || researchPlanning || researchPreviewLoading || researchRunning || researchReportLoading}
                 onClick={() => void handleUnifiedPromptSubmit()}
               >
-                {unifiedPromptIsResearch ? '开始完整分析' : '开始提问'}
+                {actionLabel}
               </Button>
             </div>
           </Space>

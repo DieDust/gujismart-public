@@ -30,6 +30,8 @@ const requiredTools = [
   'library_stats',
   'vector_search',
   'vector_index_stats',
+  'list_library_organization_context',
+  'submit_library_organization',
 ]
 
 for (const name of requiredTools) {

@@ -1,6 +1,9 @@
 import { randomUUID } from 'crypto'
 import { lstat, realpath, stat } from 'fs/promises'
 import { basename, resolve } from 'path'
+import type { FileCapabilityErrorCode } from '../shared/types'
+
+export type { FileCapabilityErrorCode } from '../shared/types'
 
 export type FileCapabilityPurpose =
   | 'document-import'
@@ -10,23 +13,6 @@ export type FileCapabilityPurpose =
 
 export type FileCapabilityKind = 'file' | 'directory'
 export type FileCapabilityConsumeMode = 'once' | 'session'
-
-export type FileCapabilityErrorCode =
-  | 'CAPABILITY_UNKNOWN'
-  | 'CAPABILITY_EXPIRED'
-  | 'CAPABILITY_OWNER_MISMATCH'
-  | 'CAPABILITY_PURPOSE_MISMATCH'
-  | 'CAPABILITY_KIND_MISMATCH'
-  | 'CAPABILITY_ALREADY_CONSUMED'
-  | 'CAPABILITY_ALREADY_LOCKED'
-  | 'CAPABILITY_TARGET_MISSING'
-  | 'CAPABILITY_TARGET_CHANGED'
-  | 'CAPABILITY_SYMLINK_REJECTED'
-  | 'CAPABILITY_BATCH_LIMIT'
-  | 'CAPABILITY_INVALID_REQUEST'
-  | 'CAPABILITY_LEASE_UNKNOWN'
-  | 'CAPABILITY_LEASE_EXPIRED'
-  | 'CAPABILITY_LEASE_MISMATCH'
 
 export class FileCapabilityError extends Error {
   readonly code: FileCapabilityErrorCode

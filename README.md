@@ -44,7 +44,9 @@ QQ 交流群：**1124897826**（文献管理软件交流群）。欢迎交流使
 - **检索与证据**：全文检索、语义扩展/AI 检索（视配置）、保存检索和摘录保存；向量证据导出。
 - **AI 辅助**：OpenAI 兼容接口，用于元数据提取、文献问答、总结和跨文献综合。
 - **研究写作**：研究项目、摘录、引用模板和 Markdown/JSON 等导出。
-- **AI 工具连接（MCP）**：设置中一键开关与配置复制；本机 Agent（Cursor / Claude / Codex / Trae 等）可只读检索文献库。详见 [docs/MCP.md](docs/MCP.md)。
+- **AI 工具连接（MCP）**：本机 AI 客户端可以检索文献、阅读原文，并向「文献整理」提交待审核的分类建议。见 [MCP 配置与工具](docs/MCP.md)。
+- **文献整理**：文件夹批量导入保留子目录。可用正则规则、当前 AI 模型或外部 MCP 建议整理标题、磁盘文件名、文件夹和标签，审核预览后应用。
+- **资料查找和写作**：AI 助手可直接查找本地资料，或根据当前范围的文献摘录和页码起草正文。
 
 ## 技术栈
 
@@ -82,7 +84,8 @@ npm run check:mcp
 - `npm run check`：运行类型检查、合同回归、乱码检查和开源卫生检查。
 - `npm run build`：构建 Electron main、preload 和 renderer。
 - `npm run smoke`：运行 Electron 冒烟测试。
-- `npm run check:mcp`：检查 AI 工具（MCP）合同与只读工具集成。
+- `npm run check:mcp`：检查 MCP 检索和整理建议工具的接口。
+- `npm run test:library-organization`：验证递归导入、磁盘目录同步、整理建议、MCP 审核及 AI 写作的出处。
 - `npm run mcp`：开发态 headless MCP 启动（需数据目录；最终用户优先用设置页一键配置）。
 
 更多回归测试和脚本卫生规则见 [docs/SCRIPTS.md](docs/SCRIPTS.md)。维护者发布新版本前必须遵循 [开源发布操作规范](docs/OPEN_SOURCE_RELEASE.md)。依赖本地私有文献库的人工 QA 脚本不进入公开仓库。
@@ -94,6 +97,8 @@ npm run check:mcp
 - 开发模式：数据默认在项目内的 `data/` 目录。
 - 安装版 / 便携版：数据默认在可执行文件同级的 `data/` 目录（设置 → 数据管理 →「打开数据目录」可确认）。
 - 也可用环境变量 `GUJISMART_DATA_DIR` 指定数据根目录。
+
+在「文件夹」页选择「在磁盘打开」，可以访问数据目录下的 `文献目录`。软件内的目录和文献归属会同步到这里，原件以副本形式归档，旧文库的 OCR 和校对继续使用原有存储。缺少本地原件的文献仍可阅读已有的识别和校对内容。
 
 AI/OCR 相关 API Key 不应写入仓库，请在应用设置页中配置。开源贡献时不要提交真实数据库、真实文献、用户目录、日志或临时调试输出。
 飞桨云端 OCR 的多 Token 接力、100 页分段和失败分段续跑规则见 [PaddleOCR 多 Token 接力说明](docs/PADDLE_OCR_TOKEN_POOL.md)。

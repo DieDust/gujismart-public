@@ -78,7 +78,8 @@ assert(
 assert(
   fileBranch.includes('if (!copiedPdf)')
     && fileBranch.includes('await copyFile(filePath, destPath)')
-    && fileBranch.includes('INSERT INTO documents'),
+    && fileBranch.includes('storeImportedDocument(id, folderId,')
+    && importHandler.includes('INSERT INTO documents'),
   'Non-PDF imports should still copy normally while PDFs reuse the streamed copy',
 )
 assert(

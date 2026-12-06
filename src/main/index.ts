@@ -14,6 +14,7 @@ import { shutdownHealthReportWorkers } from './health-report-worker-client'
 import { shutdownSearchIndexWorkers } from './search-index-worker-client'
 import { shutdownSearchExportQueryWorkers } from './search-export-query-worker-client'
 import { shutdownDatabaseDiagnosticsWorkers } from './database-diagnostics-worker-client'
+import { startLibraryFileSync, stopLibraryFileSync } from './library-file-sync'
 import { ensureDisabledMetadataTagBindingsCleared, ensureEnabledMetadataTagBindingsRebuilt } from './metadata-tags'
 import { shutdownStartupRecovery } from './startup-recovery'
 import {
@@ -408,6 +409,7 @@ async function shutdownApplicationRuntime(): Promise<void> {
   if (runtimeShutdownPromise) return runtimeShutdownPromise
   runtimeShutdownStarted = true
   runtimeShutdownPromise = (async () => {
+    await stopLibraryFileSync()
     if (fileCapabilitySweepTimer) {
       clearInterval(fileCapabilitySweepTimer)
       fileCapabilitySweepTimer = null
@@ -576,6 +578,7 @@ if (mcpLaunch.isMcp) {
       withStartupPhaseSync('createWindow', () => {
         createWindow()
       })
+      startLibraryFileSync()
       logStartupTimingSummary('after-createWindow')
       // Delay allow-list preload further: reading every document file_path from SQLite
       // then statting/canonicalizing them causes open-path disk pressure on large libraries.

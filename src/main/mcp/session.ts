@@ -14,7 +14,8 @@ export async function runMcpDatabaseSession(options: {
     options.closeDatabase()
   }
   const beforeLibraryTool = (): Promise<void> => {
-    startup ??= Promise.resolve().then(async () => {
+    if (startup) return startup.then(options.authorize)
+    startup = Promise.resolve().then(async () => {
       options.checkCredentialsPresent()
       databaseAttempted = true
       try {

@@ -12,9 +12,11 @@ import {
   FolderAddOutlined,
   FolderOpenOutlined,
   FolderOutlined,
+  HddOutlined,
   InboxOutlined,
   ImportOutlined,
   PictureOutlined,
+  PartitionOutlined,
   PlusOutlined,
   QuestionCircleOutlined,
   ReloadOutlined,
@@ -34,6 +36,7 @@ import { buildDocumentFolderMenuItems } from '../utils/documentFolderMenu'
 import { getErrorMessage } from '@shared/errors'
 import { getPdfFileInfo, renderPdfFilePageToImage } from '../utils/pdf'
 import { ensurePdfPageImagesForOcr as ensureOcrPageImages } from '../utils/ocrPageImages'
+import LibraryOrganizerModal from '../components/LibraryOrganizerModal'
 
 const { Sider, Content } = Layout
 const { Title, Text } = Typography
@@ -393,6 +396,8 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   const [collapsedIds, setCollapsedIds] = useState<string[]>([])
   const [dropTarget, setDropTarget] = useState<{ id: string; position: FolderDropPosition } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
+  const [organizerOpen, setOrganizerOpen] = useState(false)
+  const [openingDisk, setOpeningDisk] = useState(false)
   const [editingFolder, setEditingFolder] = useState<FolderOverviewItem | null>(null)
   const [editorName, setEditorName] = useState('')
   const [editorParentId, setEditorParentId] = useState<string | null>(null)
@@ -425,6 +430,18 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   const selectedIsUnfiled = selectedFolderId === UNFILED_FOLDER_ID
   const selectedFolder = selectedFolderId && !selectedIsUnfiled ? folderById.get(selectedFolderId) || null : null
   const selectedDocumentIdSet = useMemo(() => new Set(selectedDocumentIds), [selectedDocumentIds])
+
+  async function openDiskFolder(): Promise<void> {
+    setOpeningDisk(true)
+    try {
+      const result = await window.api.openLibraryDiskFolder(selectedFolder?.id || null)
+      if (result.missingFiles) message.info(`项目中有 ${result.missingFiles} 个归档位置缺少本地原件`)
+    } catch (error) {
+      message.error(getErrorMessage(error, '无法打开磁盘文件夹'))
+    } finally {
+      setOpeningDisk(false)
+    }
+  }
   const documentIdOrder = useMemo(() => folderContent?.documents.map((doc) => doc.id) || [], [folderContent])
   const childFolders = useMemo(() => (
     selectedIsUnfiled
@@ -1243,15 +1260,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
     setImportProgressText('正在解析拖入的文件')
     message.loading({ content: '正在解析拖入的文件…', key: FOLDERS_IMPORT_MESSAGE_KEY, duration: 0 })
 
-      const sources = selection.sources
-      const sourceFolderIds = new Map<string, string>()
-
-      for (const source of sources.filter((item) => item.isDirectory)) {
-        const folder = await window.api.createFolderFromImportSource(selection.selectionId, source.sourceId, folderId || null)
-        if (folder?.id) sourceFolderIds.set(source.sourceId, folder.id)
-        await delay(0)
-      }
-
+      const libraryProjectId = (await window.api.getActiveLibraryProject()).id
       const importBatchSize = await getConfiguredImportBatchSize()
       const defaultOcrEngine = await getConfiguredDefaultFolderOcrEngine()
       let importedCount = 0
@@ -1259,14 +1268,6 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
       const failedResults: ImportDocumentResult[] = []
       const autoOcrDocIds: string[] = []
       const pdfPreviewQueue: Array<{ docId: string; filePath: string; fileIndex: number; totalFiles: number; pageCount?: number }> = []
-      const folderAssociationMap = new Map<string, string[]>()
-      const queueFolderAssociation = (docId: string, targetFolderId: string | null) => {
-        if (!docId || !targetFolderId) return
-        const current = folderAssociationMap.get(targetFolderId) || []
-        current.push(docId)
-        folderAssociationMap.set(targetFolderId, current)
-      }
-
       let cursor: string | null = null
       let batchIndex = 0
       let processedFileCount = 0
@@ -1277,31 +1278,35 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
         const selectionBatch = selectionBatchResult.value
         selectionDone = selectionBatch.done
         cursor = selectionBatch.nextCursor
+        const batch = selectionBatch.items.map((item) => item.grantId)
+        const folderAssignments = new Map(await window.api.resolveImportFolderPlacements(selection.selectionId, batch, {
+          parentId: folderId,
+          libraryProjectId,
+          includeDirectories: true,
+        }))
         if (selectionBatch.items.length === 0) {
           if (selectionDone) await window.api.releaseImportSelection(selection.selectionId)
           continue
         }
         batchIndex += 1
-        const batch = selectionBatch.items.map((item) => item.grantId)
-        const sourceIdByGrantId = new Map(selectionBatch.items.map((item) => [item.grantId, item.sourceId]))
         const start = processedFileCount
         processedFileCount += batch.length
         const progressText = `正在导入第 ${batchIndex} 批（本批 ${batch.length} 个文件）`
         setImportProgressText(progressText)
         message.loading({ content: progressText, key: FOLDERS_IMPORT_MESSAGE_KEY, duration: 0 })
 
-        const batchResults = await window.api.importDocuments(batch, { ocrEngine: defaultOcrEngine })
+        const batchFolders: Array<[string, string]> = []
+        for (const grantId of batch) {
+          const target = folderAssignments.get(grantId) || folderId
+          if (target) batchFolders.push([grantId, target])
+        }
+        const batchResults = await window.api.importDocuments(batch, { ocrEngine: defaultOcrEngine, libraryProjectId, folderAssignments: batchFolders })
         for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
           const result = batchResults[resultIndex]
-          const sourceGrantId = result.sourceGrantId || batch[resultIndex] || ''
           if (!result.success) {
             failedResults.push(result)
             continue
           }
-
-          const sourceId = sourceIdByGrantId.get(sourceGrantId)
-          const targetFolderId = (sourceId && sourceFolderIds.get(sourceId)) || folderId || null
-          queueFolderAssociation(result.id, targetFolderId)
 
           if (result.sourceType === 'duplicate-pdf' || result.sourceType === 'restored-pdf') {
             duplicateCount += 1
@@ -1327,16 +1332,6 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
         }
         await delay(0)
         if (selectionDone) await window.api.releaseImportSelection(selection.selectionId)
-      }
-
-      for (const [targetFolderId, docIds] of folderAssociationMap.entries()) {
-        const uniqueDocIds = Array.from(new Set(docIds))
-        const associationBatches = chunkArray(uniqueDocIds, importBatchSize)
-        for (let batchIndex = 0; batchIndex < associationBatches.length; batchIndex += 1) {
-          setImportProgressText(`正在写入文件夹归属 ${batchIndex + 1}/${associationBatches.length}`)
-          await window.api.addDocumentsToFolder(associationBatches[batchIndex], targetFolderId)
-          await delay(0)
-        }
       }
 
       for (const item of pdfPreviewQueue.slice(0, 24)) {
@@ -2024,6 +2019,10 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             {selectedFolder || selectedIsUnfiled ? (
               <Button icon={<FolderOpenOutlined />} onClick={() => onOpenFolder?.(selectedIsUnfiled ? UNFILED_FOLDER_ID : selectedFolder?.id || '')}>在文献库中打开</Button>
             ) : null}
+            {!selectedIsUnfiled ? (
+              <Button icon={<HddOutlined />} loading={openingDisk} onClick={() => void openDiskFolder()}>在磁盘打开</Button>
+            ) : null}
+            <Button icon={<PartitionOutlined />} onClick={() => setOrganizerOpen(true)}>文献整理</Button>
             <Button type="primary" icon={<FolderAddOutlined />} onClick={() => openCreateFolder(selectedFolder?.id || null)}>新建文件夹</Button>
           </Space>
         </div>
@@ -2111,6 +2110,15 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
         ) : null}
       </Content>
 
+      {organizerOpen ? (
+        <LibraryOrganizerModal
+          selectedIds={selectedDocumentIds}
+          folderId={selectedFolder?.id}
+          folderName={selectedFolder?.name}
+          unfiled={selectedIsUnfiled}
+          onClose={() => setOrganizerOpen(false)}
+        />
+      ) : null}
       <Modal
         title={editingFolder ? '重命名文件夹' : '新建文件夹'}
         open={editorOpen}

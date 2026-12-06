@@ -1187,6 +1187,8 @@ export async function callLLM(messages: ChatMessage[], options: LlmCallOptions =
   return String(getPathValue(data, ['choices', '0', 'message', 'content']) || '')
 }
 
+export class LlmStreamUnsupportedError extends Error {}
+
 export async function callLLMStream(
   messages: ChatMessage[],
   onDelta: (delta: string) => void,
@@ -1220,39 +1222,70 @@ export async function callLLMStream(
       signal: controller.signal,
     })
 
-    if (!response.ok || !response.body) {
+    if (!response.ok) {
       const text = await response.text().catch(() => '')
+      if ([400, 405, 415, 422, 501].includes(response.status) && /stream|流式/.test(text.toLowerCase())) {
+        throw new LlmStreamUnsupportedError(provider + ' 当前模型不支持流式输出')
+      }
+      if ([400, 422].includes(response.status) && getCompatibleRetryBody(requestBody, text)) {
+        throw new LlmStreamUnsupportedError(provider + ' 当前模型要求兼容请求参数')
+      }
       throw new Error(`${provider} LLM 流式请求失败: ${text || response.statusText}`)
     }
+    if (response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
+      const data: unknown = await response.json()
+      const answer = getPathValue(data, ['choices', '0', 'message', 'content'])
+      if (typeof answer !== 'string' || !answer.trim()) throw new LlmStreamUnsupportedError(provider + ' 未返回可用的流式正文')
+      onDelta(answer)
+      return answer
+    }
+    if (!response.body) throw new LlmStreamUnsupportedError(provider + ' 未返回可用的流式正文')
 
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
     let fullText = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() || ''
-      for (const rawLine of lines) {
-        const line = rawLine.trim()
-        if (!line || !line.startsWith('data:')) continue
-        const data = line.slice(5).trim()
-        if (!data || data === '[DONE]') continue
-        try {
-          const parsed = JSON.parse(data)
-          const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content ?? ''
-          if (!delta) continue
-          fullText += delta
-          onDelta(delta)
-        } catch {
-          // Ignore malformed SSE keepalive chunks.
-        }
+    function readEventLine(rawLine: string): boolean {
+      const line = rawLine.trim()
+      if (!line.startsWith('data:')) return false
+      const data = line.slice(5).trim()
+      if (data === '[DONE]') return true
+      if (!data) return false
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(data)
+      } catch {
+        return false
       }
+      const error = getPathValue(parsed, ['error', 'message'])
+      if (typeof error === 'string' && error) throw new Error(provider + ' 流式请求失败：' + error)
+      const delta = getPathValue(parsed, ['choices', '0', 'delta', 'content'])
+        ?? (!fullText ? getPathValue(parsed, ['choices', '0', 'message', 'content']) : null)
+      if (typeof delta === 'string' && delta) {
+        fullText += delta
+        onDelta(delta)
+      }
+      return false
     }
 
+    try {
+      let ended = false
+      while (!ended) {
+        const { done, value } = await reader.read()
+        if (done) {
+          readEventLine(buffer + decoder.decode())
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() || ''
+        ended = lines.some(readEventLine)
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined)
+    }
+
+    if (!fullText.trim()) throw new LlmStreamUnsupportedError(provider + ' 未返回可用的流式正文')
     return fullText
   } catch (error: unknown) {
     if (isAbortError(error)) {

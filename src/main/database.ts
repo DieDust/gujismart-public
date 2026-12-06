@@ -2,6 +2,7 @@
 import { randomUUID } from 'crypto'
 import { assertDirectoryWritable, describeDirectoryAccessFailure } from './directory-access'
 import { clearPreparedStatements, prepareCachedStatement } from './database-statements'
+import { LIBRARY_FILE_SYNC_SCHEMA } from './library-file-sync-schema'
 import { basename, dirname, join, normalize, resolve } from 'path'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import Database from 'better-sqlite3'
@@ -429,10 +430,21 @@ CREATE TABLE IF NOT EXISTS library_project_documents (
   document_id TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  archive_name TEXT,
   PRIMARY KEY (project_id, document_id),
   FOREIGN KEY (project_id) REFERENCES library_projects(id) ON DELETE CASCADE,
   FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS library_organization_drafts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES library_projects(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  plan_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_library_organization_drafts_project
+  ON library_organization_drafts(project_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS pages (
   id TEXT PRIMARY KEY,
@@ -2719,6 +2731,8 @@ function migrateExistingSchema(sqlite: NativeDatabase): void {
     ).run(defaultLibraryProjectId)
   })()
   migrateFoldersToLibraryProjects(sqlite, defaultLibraryProjectId)
+  addColumnIfMissing(sqlite, 'library_project_documents', 'archive_name TEXT', 'archive_name')
+  sqlite.exec(LIBRARY_FILE_SYNC_SCHEMA)
   sqlite.exec(`
     CREATE INDEX IF NOT EXISTS idx_folders_library_project
       ON folders(library_project_id, parent_id, sort_order);

@@ -104,6 +104,9 @@ import type {
   Folder,
   FolderContentResult,
   FolderContentOptions,
+  LibraryOrganizationDraft,
+  LibraryOrganizationPreview,
+  LibraryOrganizationRequest,
   FolderCreatePayload,
   FolderDocumentMovePayload,
   FolderImportFile,
@@ -133,6 +136,7 @@ import type {
   ImportDocumentOptions,
   ImportSelection,
   ImportSelectionBatch,
+  ImportFolderPlacementOptions,
   ImportProgressEvent,
   InitializePdfPagesOptions,
   PdfInfoResult,
@@ -634,6 +638,16 @@ const api = {
     ipcRenderer.invoke('aiResearch:exportDataset', datasetId, format),
 
   listFolders: (): Promise<Folder[]> => ipcRenderer.invoke('folders:list'),
+  openLibraryDiskFolder: (folderId: string | null): Promise<{ missingFiles: number }> =>
+    ipcRenderer.invoke('folders:openDisk', folderId),
+  listLibraryOrganizationDrafts: (projectId: string): Promise<LibraryOrganizationDraft[]> =>
+    ipcRenderer.invoke('organizer:listDrafts', projectId),
+  previewLibraryOrganization: (request: LibraryOrganizationRequest): Promise<LibraryOrganizationPreview> =>
+    ipcRenderer.invoke('organizer:preview', request),
+  applyLibraryOrganizationDraft: (projectId: string, draftId: string, docIds: string[]): Promise<{ applied: number }> =>
+    ipcRenderer.invoke('organizer:apply', projectId, draftId, docIds),
+  discardLibraryOrganizationDraft: (projectId: string, draftId: string): Promise<void> =>
+    ipcRenderer.invoke('organizer:discard', projectId, draftId),
   getFolderOverview: (): Promise<FolderOverviewResult> => ipcRenderer.invoke('folders:getOverview'),
   getFolderContent: (options?: FolderContentOptions | string | null): Promise<FolderContentResult> =>
     ipcRenderer.invoke('folders:getContent', options),
@@ -642,6 +656,8 @@ const api = {
     ipcRenderer.invoke('folders:create', data),
   createFolderFromImportSource: (selectionId: string, sourceId: string, parentId?: string | null, libraryProjectId?: string): Promise<Folder | null> =>
     ipcRenderer.invoke('folders:createFromImportSource', selectionId, sourceId, parentId, libraryProjectId),
+  resolveImportFolderPlacements: (selectionId: string, grantIds: string[], options: ImportFolderPlacementOptions): Promise<Array<[string, string]>> =>
+    ipcRenderer.invoke('folders:resolveImportPlacements', selectionId, grantIds, options),
   updateFolder: (id: string, data: FolderUpdatePayload): Promise<boolean> =>
     ipcRenderer.invoke('folders:update', id, data),
   moveFolder: (data: FolderMovePayload): Promise<Folder[]> =>

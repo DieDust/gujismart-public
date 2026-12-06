@@ -2,7 +2,6 @@
  * Minimal MCP (Model Context Protocol) server over stdio.
  * No public network: AI clients spawn this process locally.
  */
-import { createInterface } from 'readline'
 import { MCP_TOOL_DEFINITIONS, callLibraryTool } from './library-tools'
 
 const SERVER_INFO = {
@@ -19,17 +18,9 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>
 }
 
-function writeMessage(payload: unknown): void {
+function writeMessage(payload: unknown, framed: boolean): void {
   const body = JSON.stringify(payload)
-  process.stdout.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`)
-}
-
-function writeResult(id: JsonRpcId, result: unknown): void {
-  writeMessage({ jsonrpc: '2.0', id, result })
-}
-
-function writeError(id: JsonRpcId, code: number, message: string): void {
-  writeMessage({ jsonrpc: '2.0', id, error: { code, message } })
+  process.stdout.write(framed ? `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}` : body + '\n')
 }
 
 /** Also accept newline-delimited JSON (some clients use NDJSON instead of LSP framing). */
@@ -46,10 +37,20 @@ function parseIncoming(chunk: string): JsonRpcRequest[] {
   return []
 }
 
-async function handleRequest(message: JsonRpcRequest, beforeLibraryTool?: () => Promise<void>): Promise<void> {
+async function handleRequest(
+  message: JsonRpcRequest,
+  send: (payload: unknown) => void,
+  beforeLibraryTool?: () => Promise<void>,
+): Promise<void> {
   const id = message.id ?? null
   const method = String(message.method || '')
   const params = (message.params || {}) as Record<string, unknown>
+  function writeResult(id: JsonRpcId, result: unknown): void {
+    send({ jsonrpc: '2.0', id, result })
+  }
+  function writeError(id: JsonRpcId, code: number, message: string): void {
+    send({ jsonrpc: '2.0', id, error: { code, message } })
+  }
 
   try {
     if (method === 'initialize') {
@@ -61,6 +62,7 @@ async function handleRequest(message: JsonRpcRequest, beforeLibraryTool?: () => 
           tools: { listChanged: false },
         },
         serverInfo: SERVER_INFO,
+        instructions: 'Search the active library with library_search. Read the cited pages with get_page_text before drafting and preserve the document title and page numbers in citations. For classification, read list_library_organization_context and use submit_library_organization to leave a draft for the user to review in the desktop app.',
       })
       return
     }
@@ -87,6 +89,7 @@ async function handleRequest(message: JsonRpcRequest, beforeLibraryTool?: () => 
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
+          ...(tool.annotations ? { annotations: tool.annotations } : {}),
         })),
       })
       return
@@ -145,17 +148,18 @@ export function runMcpStdioServer(beforeLibraryTool: () => Promise<void>): Promi
     process.stderr.write(`${args.map(String).join(' ')}\n`)
   }
 
-  let buffer = ''
-  // Windows/Electron: ensure flowing mode so MCP frames are delivered.
-  process.stdin.setEncoding('utf8')
-  if (typeof process.stdin.resume === 'function') process.stdin.resume()
+  let buffer: Buffer = Buffer.alloc(0)
 
   const processBuffer = async () => {
     while (true) {
       // LSP-style Content-Length framing
-      const headerEnd = buffer.indexOf('\r\n\r\n')
-      if (headerEnd >= 0) {
-        const header = buffer.slice(0, headerEnd)
+      const nl = buffer.indexOf(0x0a)
+      if (nl < 0) return
+      const firstLine = buffer.subarray(0, nl).toString('utf8')
+      if (/^Content-Length:/i.test(firstLine.trim())) {
+        const headerEnd = buffer.indexOf('\r\n\r\n')
+        if (headerEnd < 0) return
+        const header = buffer.subarray(0, headerEnd).toString('ascii')
         const match = /Content-Length:\s*(\d+)/i.exec(header)
         if (!match) {
           buffer = buffer.slice(headerEnd + 4)
@@ -165,24 +169,21 @@ export function runMcpStdioServer(beforeLibraryTool: () => Promise<void>): Promi
         const bodyStart = headerEnd + 4
         const bodyEnd = bodyStart + length
         if (buffer.length < bodyEnd) return
-        const body = buffer.slice(bodyStart, bodyEnd)
+        const body = buffer.subarray(bodyStart, bodyEnd).toString('utf8')
         buffer = buffer.slice(bodyEnd)
         try {
           const message = JSON.parse(body) as JsonRpcRequest
-          await handleRequest(message, beforeLibraryTool)
+          await handleRequest(message, (payload) => writeMessage(payload, true), beforeLibraryTool)
         } catch (error) {
           process.stderr.write(`[gujismart-mcp] bad frame: ${error}\n`)
         }
         continue
       }
 
-      // NDJSON fallback: one JSON object per line
-      const nl = buffer.indexOf('\n')
-      if (nl < 0) return
-      const line = buffer.slice(0, nl)
+      // Stdio MCP sends one UTF-8 message per line.
       buffer = buffer.slice(nl + 1)
-      for (const message of parseIncoming(line)) {
-        await handleRequest(message, beforeLibraryTool)
+      for (const message of parseIncoming(firstLine)) {
+        await handleRequest(message, (payload) => writeMessage(payload, false), beforeLibraryTool)
       }
     }
   }
@@ -190,10 +191,10 @@ export function runMcpStdioServer(beforeLibraryTool: () => Promise<void>): Promi
   return new Promise<void>((resolve, reject) => {
     let draining = Promise.resolve()
     let finishing = false
-    const onData = (chunk: string): void => {
+    const onData = (chunk: Buffer): void => {
       if (finishing) return
       draining = draining.then(async () => {
-        buffer += chunk
+        buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk
         await processBuffer()
       })
       void draining.catch(finish)
@@ -220,6 +221,7 @@ export function runMcpStdioServer(beforeLibraryTool: () => Promise<void>): Promi
       )
     }
     process.stdin.on('data', onData)
+    process.stdin.resume()
     process.stdin.once('end', finish)
     process.stdin.once('close', finish)
     process.stdin.once('error', finish)
@@ -227,32 +229,13 @@ export function runMcpStdioServer(beforeLibraryTool: () => Promise<void>): Promi
     process.once('SIGINT', onSignal)
     process.once('SIGTERM', onSignal)
     if (process.stdin.readableEnded || process.stdin.destroyed) finish()
-    process.stderr.write('[gujismart-mcp] ready (stdio MCP, read-only library tools)\n')
+    process.stderr.write('[gujismart-mcp] ready (stdio MCP, library tools)\n')
   })
 }
 
 /** For regression tests without stdio loop. */
 export async function handleMcpJsonRpcForTest(message: JsonRpcRequest): Promise<unknown> {
-  const captured: unknown[] = []
-  const originalWrite = process.stdout.write.bind(process.stdout)
-  ;(process.stdout as { write: typeof process.stdout.write }).write = ((chunk: string | Uint8Array) => {
-    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
-    const idx = text.indexOf('{')
-    if (idx >= 0) {
-      try {
-        captured.push(JSON.parse(text.slice(idx)))
-      } catch {
-        // ignore
-      }
-    }
-    return true
-  }) as typeof process.stdout.write
-  try {
-    await handleRequest(message)
-  } finally {
-    process.stdout.write = originalWrite
-  }
-  return captured[captured.length - 1]
+  let response: unknown
+  await handleRequest(message, (payload) => { response = payload })
+  return response
 }
-
-export { createInterface }
