@@ -16,12 +16,13 @@ import { stableLocatorFromLegacySearchLocator } from '../shared/stable-reader-lo
 import { resolveCanonicalPageContent } from './canonical-content'
 import { attachSearchSnapshot, getLibrarySearchGeneration, recordSearchSnapshotAggregate, validateSearchSnapshot } from './search-snapshots'
 import { statusEnvelopeFromSearchIndexStatus } from '../shared/status-envelope'
-import { getDataDir, getDatabaseFilePath, isFtsAvailable, isSearchSegmentsFtsRebuildNeeded, isSearchTrigramFtsAvailable, queryAll, queryOne, refreshSearchSegmentsFtsForDocument, run, saveDatabase, scheduleDatabaseSave, transaction } from './database'
-import { normalizeChineseSearchText, normalizeWhitespace } from './text-normalization'
+import { getDataDir, getDatabase, getDatabaseFilePath, isFtsAvailable, isSearchSegmentsFtsRebuildNeeded, isSearchTrigramFtsAvailable, queryAll, queryOne, refreshSearchSegmentsFtsForDocument, run, saveDatabase, scheduleDatabaseSave, transaction } from './database'
+import { normalizeChineseSearchText, normalizeSearchCodeUnit, normalizeWhitespace } from './text-normalization'
 import { getErrorMessage } from '../shared/errors'
 import { emitBackgroundTaskStatus } from './background-tasks'
 import {
   BACKGROUND_REINDEX_DELETE_BATCH_SIZE,
+  BACKGROUND_REINDEX_DIRTY_PAUSE_MS,
   BACKGROUND_REINDEX_DRAIN_BATCH_SIZE,
   BACKGROUND_REINDEX_DRAIN_PAUSE_MS,
   BACKGROUND_REINDEX_NGRAM_WRITE_BATCH_SIZE,
@@ -39,6 +40,7 @@ import {
   SEARCH_TRIGRAM_MIN_QUERY_LENGTH,
 } from './search-index-constants'
 import { isSearchIndexWorkerAvailable, runSearchIndexWorkerTask } from './search-index-worker-client'
+import { acknowledgeDirtySearchPages, type DirtySearchPage } from './search-index-dirty-pages'
 import { hydratePagePayloadRow, readPagePayload } from './page-payload-store'
 import { resolveFolderAndDescendantIds } from './folder-scope'
 import { getActiveLibraryProjectId } from './library-projects'
@@ -309,6 +311,8 @@ const AUTO_BACKGROUND_REINDEX_ENABLED = process.env.GUJISMART_AUTO_REINDEX !== '
 const BACKGROUND_REINDEX_DELAY_MS = 1500
 const SEARCH_FALLBACK_MAX_DOCS = 8
 const SEARCH_SCOPED_FALLBACK_MAX_DOCS = 24
+const SEARCH_PENDING_PREVIEW_PAGE_LIMIT = 200
+const SEARCH_PENDING_PREVIEW_MESSAGE = '大量页面正在后台建立索引。本次预览补搜了部分新页面，索引完成后可查看全部命中。'
 const SEARCH_STALE_GLOBAL_SCAN_LIMIT = 40
 const SEARCH_LEGACY_SEGMENT_SCAN_DOC_LIMIT = 160
 const INDEXABLE_PAGE_OCR_RESULT_CONDITION = `(
@@ -469,12 +473,11 @@ export function getDocumentSearchSessionCacheDiagnostics(): {
 }
 
 const queuedReindexDocIds = new Set<string>()
-// Documents whose full reindex is executing right now. Incremental page
-// updates must not run concurrently with a full rebuild of the same document
-// because the rebuild commit would overwrite them with stale staged content.
 const currentlyReindexingDocIds = new Set<string>()
+const failedDirtyReindexDocIds = new Set<string>()
 let reindexTimer: NodeJS.Timeout | null = null
 let reindexWorkerRunning = false
+let searchIndexShuttingDown = false
 let reindexDrainCompletedCount = 0
 let reindexDrainErrorCount = 0
 let reindexDrainLastErrorMessage = ''
@@ -703,11 +706,12 @@ function markSearchIndexDirty(): void {
 }
 
 export function isSearchIndexReindexQueuedInMemory(docId: string): boolean {
-  return queuedReindexDocIds.has(String(docId || '').trim())
+  return queuedReindexDocIds.has(docId) || currentlyReindexingDocIds.has(docId)
 }
 
 export function notifySearchContentChanged(): void {
   markSearchIndexDirty()
+  wakePendingSearchIndex()
 }
 
 export function markSearchIndexStaleForDocuments(docIds: string[]): void {
@@ -725,197 +729,8 @@ export function markSearchIndexStaleForDocuments(docIds: string[]): void {
 }
 
 export function markSearchIndexStaleForPages(pageIds: string[]): void {
-  const uniquePageIds = uniqueIds(pageIds || [])
-  if (uniquePageIds.length === 0) return
-
-  const placeholders = buildInClause(uniquePageIds)
-  const docIds = queryAll<{ doc_id: string }>(
-    `SELECT DISTINCT doc_id
-     FROM pages p
-     INNER JOIN documents d ON d.id = p.doc_id
-     WHERE p.id IN (${placeholders})
-       AND ${activeDocumentCondition('d')}`,
-    uniquePageIds,
-  ).map((item) => item.doc_id)
-  markSearchIndexStaleForDocuments(docIds)
-}
-
-// Replaces one page's search index rows in place instead of queueing a full
-// document rebuild. Returns false when the incremental path is not safe
-// (index missing/not ready, document queued for or undergoing a full rebuild)
-// so the caller can fall back to the document-level path.
-function applySearchIndexPageUpdate(pageId: string): boolean {
-  const pageRow = queryOne<SearchPageRow>(
-    `${INDEXABLE_PAGE_BASE_SELECT} WHERE p.id = ?`,
-    [pageId],
-  )
-  if (!pageRow) return false
-  const docId = String(pageRow.doc_id || '')
-  if (!docId) return false
-  // Inactive/deleted documents are dropped by the document-level path too;
-  // there is nothing to update incrementally.
-  if (resolveActiveDocumentIds([docId]).length === 0) return true
-  if (queuedReindexDocIds.has(docId) || currentlyReindexingDocIds.has(docId)) return false
-  const status = getCurrentSearchIndexStatus(docId)
-  if (status?.status !== 'ready') return false
-
-  // Match loadIndexablePagesForDocument (ORDER BY page_num) so the ordinal
-  // this page gets equals what a full rebuild would assign it.
-  const pageIndexRow = queryOne<{ count?: number | null }>(
-    `SELECT COUNT(*) as count
-     FROM pages p
-     INNER JOIN documents d ON d.id = p.doc_id
-     WHERE ${getIndexablePagesWhereClause()}
-       AND COALESCE(p.page_num, 0) < ?`,
-    [docId, Number(pageRow.page_num || 0)],
-  )
-  const pageIndex = Number(pageIndexRow?.count || 0)
-  const drafts = buildSearchIndexSegmentDrafts(docId, pageRow, pageIndex)
-  const draftGrams = drafts.map((segment) => ({
-    segment,
-    grams: getSearchNgrams(segment.normalizedText, 3, SEARCH_NGRAM_MAX_POSITIONS_STORED),
-  }))
-
-  const now = new Date().toISOString()
-  const skipFtsDelete = isSearchSegmentsFtsRebuildNeeded()
-  transaction(() => {
-    // Translation segments carry this page's page_id but are owned by the
-    // translation pipeline; page text edits must leave them untouched.
-    if (isFtsAvailable() && !skipFtsDelete) {
-      run(
-        `INSERT INTO search_segments_fts(search_segments_fts, rowid, title, normalized_text)
-         SELECT 'delete', rowid, COALESCE(title, ''), COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'
-           AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId, pageId],
-      )
-    }
-    if (isSearchTrigramFtsAvailable() && !skipFtsDelete) {
-      run(
-        `INSERT INTO search_segments_trigram(search_segments_trigram, rowid, normalized_text)
-         SELECT 'delete', rowid, COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'
-           AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId, pageId],
-      )
-    }
-    run(
-      `DELETE FROM search_ngram_index
-       WHERE segment_id IN (
-         SELECT segment_id FROM search_index_segments
-         WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'
-       )`,
-      [docId, pageId],
-    )
-    run(
-      `DELETE FROM search_index_segments
-       WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'`,
-      [docId, pageId],
-    )
-    for (const { segment, grams } of draftGrams) {
-      run(
-        `INSERT INTO search_index_segments (
-          segment_id, doc_id, page_id, page_num, source_kind, href, title, ordinal, source_start, text, normalized_text, offset_map, text_hash, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          segment.segmentId,
-          docId,
-          segment.pageId,
-          segment.pageNum,
-          segment.sourceKind,
-          segment.href,
-          segment.title,
-          segment.ordinal,
-          segment.sourceStart,
-          segment.text.length > SEARCH_INDEX_SEGMENT_STORED_TEXT_MAX_CHARS
-            ? segment.text.slice(0, SEARCH_INDEX_SEGMENT_STORED_TEXT_MAX_CHARS)
-            : segment.text,
-          segment.normalizedText,
-          '',
-          segment.textHash,
-          now,
-        ],
-      )
-      grams.forEach(({ gram, positions, hitCount }) => {
-        run(
-          `INSERT INTO search_ngram_index (gram, segment_id, doc_id, positions, hit_count)
-           VALUES (?, ?, ?, ?, ?)`,
-          [gram, segment.segmentId, docId, JSON.stringify(positions), hitCount],
-        )
-      })
-    }
-    if (isFtsAvailable()) {
-      run(
-        `INSERT INTO search_segments_fts (rowid, title, normalized_text)
-         SELECT rowid, COALESCE(title, ''), COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'
-           AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId, pageId],
-      )
-    }
-    if (isSearchTrigramFtsAvailable()) {
-      run(
-        `INSERT INTO search_segments_trigram (rowid, normalized_text)
-         SELECT rowid, COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND page_id = ? AND source_kind != 'translation'
-           AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId, pageId],
-      )
-    }
-    const storedHashes = queryAll<{ text_hash: string }>(
-      `SELECT COALESCE(text_hash, '') as text_hash
-       FROM search_index_segments
-       WHERE doc_id = ?
-       ORDER BY CASE WHEN source_kind = 'translation' THEN 1 ELSE 0 END, ordinal ASC, segment_id ASC`,
-      [docId],
-    )
-    updateSearchIndexStatus(docId, 'ready', {
-      sourceHash: versionedSourceHash(storedHashes.map((row) => row.text_hash)),
-      segmentCount: storedHashes.length,
-      indexedAt: now,
-    })
-  })
-
-  scheduleDatabaseSave()
-  markSearchIndexDirty()
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const embedding = require('./embedding-index') as {
-      notifyDocumentReadyForEmbedding?: (id: string) => void
-    }
-    embedding.notifyDocumentReadyForEmbedding?.(docId)
-  } catch {
-    // ignore
-  }
-  return true
-}
-
-const pendingPageIndexUpdatePageIds = new Set<string>()
-
-// Single-page save path: replace just this page's index rows right away and
-// keep the whole-document background rebuild as the fallback for every case
-// the incremental path cannot prove safe.
-export function updateSearchIndexForPageEdit(pageId: string): void {
-  const id = String(pageId || '').trim()
-  if (!id) return
-  markSearchIndexDirty()
-  if (pendingPageIndexUpdatePageIds.has(id)) return
-  pendingPageIndexUpdatePageIds.add(id)
-  setImmediate(() => {
-    pendingPageIndexUpdatePageIds.delete(id)
-    try {
-      if (!applySearchIndexPageUpdate(id)) {
-        markSearchIndexStaleForPages([id])
-      }
-    } catch (error) {
-      console.warn('[Search] Incremental page index update failed, falling back to document reindex', error)
-      markSearchIndexStaleForPages([id])
-    }
-  })
+  // SQLite records changed pages when the source transaction commits.
+  if (pageIds.length > 0) notifySearchContentChanged()
 }
 
 function normalizeSearchText(value: string): string {
@@ -927,7 +742,7 @@ function normalizeSearchTextWithOffsetMap(value: string): { text: string; offset
   const offsets: number[] = []
   let normalized = ''
   for (let index = 0; index < source.length; index += 1) {
-    const part = normalizeSearchText(source[index])
+    const part = normalizeSearchCodeUnit(source.charCodeAt(index))
     for (let partIndex = 0; partIndex < part.length; partIndex += 1) {
       normalized += part[partIndex]
       offsets.push(index)
@@ -1482,16 +1297,11 @@ function isBackgroundReindexPaused(): boolean {
 
 export function pauseBackgroundSearchReindex(): void {
   backgroundReindexPauseDepth += 1
-  if (reindexTimer) {
-    clearTimeout(reindexTimer)
-    reindexTimer = null
-  }
 }
 
 export function resumeBackgroundSearchReindex(options: { delayMs?: number; reason?: SearchIndexReindexReason } = {}): void {
   backgroundReindexPauseDepth = Math.max(0, backgroundReindexPauseDepth - 1)
   if (backgroundReindexPauseDepth > 0) return
-  if (!AUTO_BACKGROUND_REINDEX_ENABLED || queuedReindexDocIds.size === 0 || reindexTimer || reindexWorkerRunning) return
   scheduleBackgroundReindex([], {
     delayMs: options.delayMs ?? BACKGROUND_REINDEX_DRAIN_PAUSE_MS,
     reason: options.reason ?? 'ocr-batch-deferred',
@@ -1760,6 +1570,7 @@ function commitStagedSearchIndexForDocument(
   sourceHash: string,
   segmentCount: number,
   now: string,
+  dirtyPages: DirtySearchPage[],
 ): void {
   transaction(() => {
     const skipFtsDelete = isSearchSegmentsFtsRebuildNeeded()
@@ -1839,6 +1650,7 @@ function commitStagedSearchIndexForDocument(
          updated_at = excluded.updated_at`,
       [docId, 'ready', sourceHash, segmentCount, null, now, now],
     )
+    acknowledgeDirtySearchPages(getDatabase(), dirtyPages)
   })
 
   try {
@@ -1874,6 +1686,7 @@ async function reindexDocumentInBackground(docId: string, totalCount: number, co
   const now = new Date().toISOString()
   const stagingJobId = createSearchIndexStagingJobId(docId)
   try {
+    const dirtyPages = queryAll<DirtySearchPage>('SELECT page_id, revision FROM search_index_dirty_pages WHERE doc_id = ?', [docId])
     updateSearchIndexStatus(docId, 'processing')
     emitSearchIndexTaskStatus({
       status: 'processing',
@@ -1932,7 +1745,7 @@ async function reindexDocumentInBackground(docId: string, totalCount: number, co
 
     const readyAt = new Date().toISOString()
     const sourceHash = versionedSourceHash(segmentHashes)
-    commitStagedSearchIndexForDocument(stagingJobId, docId, sourceHash, segmentCount, readyAt)
+    commitStagedSearchIndexForDocument(stagingJobId, docId, sourceHash, segmentCount, readyAt, dirtyPages)
     scheduleDatabaseSave()
     markSearchIndexDirty()
     return { docId, status: 'ready', segmentCount }
@@ -1949,7 +1762,7 @@ async function reindexDocumentInBackground(docId: string, totalCount: number, co
   }
 }
 
-async function reindexDocumentThroughWorker(docId: string, totalCount: number, completedCount: number): Promise<SearchReindexDocumentResult> {
+async function reindexDocumentThroughWorker(docId: string, totalCount: number, completedCount: number, incremental: boolean): Promise<SearchReindexDocumentResult> {
   queuedReindexDocIds.delete(docId)
   const doc = queryOne<Pick<SearchDocumentRow, 'id' | 'import_status'>>('SELECT id, import_status FROM documents WHERE id = ?', [docId])
   if (!doc) return { docId, status: 'missing', segmentCount: 0, error: '文献不存在' }
@@ -1972,6 +1785,7 @@ async function reindexDocumentThroughWorker(docId: string, totalCount: number, c
         docId,
         totalCount,
         completedCount,
+        incremental,
       },
       (progress) => {
         emitSearchIndexTaskStatus(progress)
@@ -1982,6 +1796,7 @@ async function reindexDocumentThroughWorker(docId: string, totalCount: number, c
     return result
   } catch (error: unknown) {
     const errorMessage = getErrorMessage(error)
+    if (searchIndexShuttingDown) return { docId, status: 'skipped', segmentCount: 0 }
     updateSearchIndexStatus(docId, 'error', { errorMessage })
     scheduleDatabaseSave()
     return { docId, status: 'error', segmentCount: 0, error: errorMessage }
@@ -1990,18 +1805,53 @@ async function reindexDocumentThroughWorker(docId: string, totalCount: number, c
   }
 }
 
+function hasDirtySearchPages(docId: string): boolean {
+  return !!queryOne('SELECT 1 FROM search_index_dirty_pages WHERE doc_id = ? LIMIT 1', [docId])
+}
+
+function getNextDirtySearchDocId(): string | undefined {
+  const excluded = [...failedDirtyReindexDocIds]
+  return queryOne<{ doc_id: string }>(
+    `SELECT q.doc_id FROM search_index_dirty_pages q JOIN documents d ON d.id = q.doc_id
+     WHERE ${activeDocumentCondition('d')}
+     ${excluded.length > 0 ? `AND q.doc_id NOT IN (${buildInClause(excluded)})` : ''}
+     ORDER BY q.rowid LIMIT 1`,
+    excluded,
+  )?.doc_id
+}
+
+function nextSearchIndexJob(): { docId: string; incremental: boolean } | null {
+  const dirtyDocId = getNextDirtySearchDocId()
+  if (dirtyDocId) return { docId: dirtyDocId, incremental: !queuedReindexDocIds.has(dirtyDocId) }
+  if (isBackgroundReindexPaused()) return null
+  const docId = queuedReindexDocIds.values().next().value
+  return docId ? { docId, incremental: false } : null
+}
+
+export function wakePendingSearchIndex(delayMs = BACKGROUND_REINDEX_DIRTY_PAUSE_MS): void {
+  if (!AUTO_BACKGROUND_REINDEX_ENABLED || searchIndexShuttingDown || reindexTimer || reindexWorkerRunning) return
+  reindexTimer = setTimeout(() => {
+    void drainReindexQueue().catch((error) => console.warn('[Search] Failed to drain pending index updates', error))
+  }, delayMs)
+  reindexTimer.unref()
+}
+
+export function stopBackgroundSearchIndex(): void {
+  searchIndexShuttingDown = true
+  if (reindexTimer) clearTimeout(reindexTimer)
+  reindexTimer = null
+}
+
 async function drainReindexQueue(): Promise<void> {
   reindexTimer = null
-  if (isBackgroundReindexPaused()) {
-    return
-  }
-  if (reindexWorkerRunning || queuedReindexDocIds.size === 0) return
-
+  if (searchIndexShuttingDown || reindexWorkerRunning) return
+  let job = nextSearchIndexJob()
+  if (!job) return
   reindexWorkerRunning = true
   if (reindexDrainCompletedCount === 0) {
     reindexDrainErrorCount = 0
     reindexDrainLastErrorMessage = ''
-    reindexDrainTotalCount = queuedReindexDocIds.size
+    reindexDrainTotalCount = Math.max(1, queuedReindexDocIds.size)
   } else {
     reindexDrainTotalCount = Math.max(reindexDrainTotalCount, reindexDrainCompletedCount + queuedReindexDocIds.size)
   }
@@ -2015,27 +1865,34 @@ async function drainReindexQueue(): Promise<void> {
     })
 
     let processedThisDrain = 0
-    while (queuedReindexDocIds.size > 0 && processedThisDrain < BACKGROUND_REINDEX_DRAIN_BATCH_SIZE && !isBackgroundReindexPaused()) {
+    while (job && processedThisDrain < BACKGROUND_REINDEX_DRAIN_BATCH_SIZE && !searchIndexShuttingDown) {
       const totalCount = Math.max(reindexDrainCompletedCount + queuedReindexDocIds.size, reindexDrainTotalCount, 1)
-      const docId = queuedReindexDocIds.values().next().value as string | undefined
-      if (!docId) break
-      const result = await reindexDocumentThroughWorker(docId, totalCount, reindexDrainCompletedCount)
-      reindexDrainCompletedCount += 1
+      const { docId, incremental } = job
+      const result = await reindexDocumentThroughWorker(docId, totalCount, reindexDrainCompletedCount, incremental)
+      if (searchIndexShuttingDown) break
       processedThisDrain += 1
       if (result.status === 'error') {
+        failedDirtyReindexDocIds.add(docId)
         reindexDrainErrorCount += 1
         reindexDrainLastErrorMessage = result.error || '后台索引更新失败'
         console.warn('[Search] Background document reindex failed', docId, result.error)
       }
+      if (result.status !== 'ready' || !hasDirtySearchPages(docId)) {
+        reindexDrainCompletedCount += 1
+        reindexDrainTotalCount = Math.max(reindexDrainTotalCount, reindexDrainCompletedCount)
+      }
       await yieldToEventLoop()
+      job = searchIndexShuttingDown ? null : nextSearchIndexJob()
     }
   } finally {
     reindexWorkerRunning = false
-    if (queuedReindexDocIds.size > 0) {
-      scheduleBackgroundReindex([], { delayMs: BACKGROUND_REINDEX_DRAIN_PAUSE_MS })
-      return
-    }
+  }
 
+  if (searchIndexShuttingDown) return
+  if (job) {
+    wakePendingSearchIndex(job.incremental ? BACKGROUND_REINDEX_DIRTY_PAUSE_MS : BACKGROUND_REINDEX_DRAIN_PAUSE_MS)
+  } else {
+    if (queuedReindexDocIds.size > 0) return
     const completedCount = reindexDrainCompletedCount
     const errorCount = reindexDrainErrorCount
     const lastErrorMessage = reindexDrainLastErrorMessage
@@ -2061,6 +1918,7 @@ function scheduleBackgroundReindex(docIds: string[], options: { activeResolved?:
     : []
   const newlyQueuedDocIds: string[] = []
   newDocIds.forEach((docId) => {
+    failedDirtyReindexDocIds.delete(docId)
     if (queuedReindexDocIds.has(docId)) return
     queuedReindexDocIds.add(docId)
     newlyQueuedDocIds.push(docId)
@@ -2079,8 +1937,9 @@ function scheduleBackgroundReindex(docIds: string[], options: { activeResolved?:
   }
   if (!AUTO_BACKGROUND_REINDEX_ENABLED) return
   if (isBackgroundReindexPaused()) return
-  if (queuedReindexDocIds.size === 0 || reindexTimer || reindexWorkerRunning) return
-  reindexTimer = setTimeout(drainReindexQueue, options.delayMs ?? BACKGROUND_REINDEX_DELAY_MS)
+  if (queuedReindexDocIds.size > 0) {
+    wakePendingSearchIndex(options.delayMs ?? BACKGROUND_REINDEX_DELAY_MS)
+  }
 }
 
 function parseSegmentMeta(page: SearchPageRow): { sourceKind: string; href: string | null; title: string | null } {
@@ -2110,42 +1969,43 @@ function loadSearchSegmentsForDocument(docId: string): SearchSegmentRow[] {
   )
 }
 
-function loadPageSegmentsForDocument(docId: string): SearchSegmentRow[] {
+function loadPageSegmentsForDocument(docId: string, pageIds?: string[]): SearchSegmentRow[] {
   if (resolveActiveDocumentIds([docId]).length === 0) return []
+  if (pageIds?.length === 0) return []
   return queryAll<SearchPageRow>(
-    `SELECT
-       id,
-       doc_id,
-       page_num,
-       proofed_text,
-       proofed_text_ref,
-       ocr_text,
-       ocr_text_ref,
-       NULL as ocr_result,
-       ocr_result_ref,
-       CASE WHEN (ocr_result IS NOT NULL AND ocr_result <> '') OR COALESCE(ocr_result_ref, '') <> '' THEN 1 ELSE 0 END as has_ocr_result,
-       COALESCE(proofed_text, ocr_text, '') as text
-     FROM pages
-     WHERE doc_id = ?
-       AND (TRIM(COALESCE(proofed_text, ocr_text, '')) <> '' OR COALESCE(proofed_text_ref, ocr_text_ref, ocr_result_ref, '') <> '')
-     ORDER BY page_num ASC`,
-    [docId],
+    `${INDEXABLE_PAGE_BASE_SELECT}
+     WHERE ${getIndexablePagesWhereClause()}
+       ${pageIds ? `AND p.id IN (${buildInClause(pageIds)})` : ''}
+     ORDER BY p.page_num ASC, p.id ASC`,
+    [docId, ...(pageIds || [])],
   ).flatMap((page, index) => (
-    buildSearchIndexSegmentDrafts(docId, page, index).map((segment) => ({
-      segment_id: segment.segmentId,
-      doc_id: page.doc_id,
-      page_id: segment.pageId,
-      page_num: segment.pageNum,
-      source_kind: segment.sourceKind,
-      href: segment.href,
-      title: segment.title,
-      ordinal: segment.ordinal,
-      source_start: segment.sourceStart,
-      text: segment.text,
-      normalized_text: segment.normalizedText,
-      offset_map: JSON.stringify(segment.offsetMap),
-    }))
+    buildSearchIndexSegmentDrafts(docId, page, Math.max(0, Number(page.page_num || index + 1) - 1))
+      .map((segment) => searchRowFromDraft(docId, segment))
   ))
+}
+
+function searchRowFromDraft(docId: string, segment: SearchIndexSegmentDraft): SearchSegmentRow {
+  return {
+    segment_id: segment.segmentId,
+    doc_id: docId,
+    page_id: segment.pageId,
+    page_num: segment.pageNum,
+    source_kind: segment.sourceKind,
+    href: segment.href,
+    title: segment.title,
+    ordinal: segment.ordinal,
+    source_start: segment.sourceStart,
+    text: segment.text,
+    normalized_text: segment.normalizedText,
+    offset_map: JSON.stringify(segment.offsetMap),
+  }
+}
+
+function loadCurrentSearchRowsForPages(docId: string, pageIds: string[], scope?: SearchOptions['translationScope']): SearchSegmentRow[] {
+  return chunkValues(pageIds).flatMap((chunk) => [
+    ...(scope === 'translation' ? [] : loadPageSegmentsForDocument(docId, chunk)),
+    ...(scope === 'source' ? [] : buildTranslationSearchIndexSegmentDrafts(docId, chunk).map((draft) => searchRowFromDraft(docId, draft))),
+  ])
 }
 
 function insertSearchNgramsForStagedSegment(jobId: string, segment: { segmentId: string; docId: string; normalizedText: string }) {
@@ -2155,6 +2015,7 @@ function insertSearchNgramsForStagedSegment(jobId: string, segment: { segmentId:
 
 export function reindexDocument(docId: string): SearchReindexDocumentResult {
   queuedReindexDocIds.delete(docId)
+  failedDirtyReindexDocIds.delete(docId)
   const doc = queryOne<Pick<SearchDocumentRow, 'id' | 'import_status'>>('SELECT id, import_status FROM documents WHERE id = ?', [docId])
   if (!doc) return { docId, status: 'missing', segmentCount: 0, error: '文献不存在' }
   if (isDeletingImportStatus(doc.import_status)) {
@@ -2166,6 +2027,7 @@ export function reindexDocument(docId: string): SearchReindexDocumentResult {
   const stagingJobId = createSearchIndexStagingJobId(docId)
   currentlyReindexingDocIds.add(docId)
   try {
+    const dirtyPages = queryAll<DirtySearchPage>('SELECT page_id, revision FROM search_index_dirty_pages WHERE doc_id = ?', [docId])
     const pages = loadIndexablePagesForDocument(docId)
     const segments = [
       ...pages.flatMap((page, index) => buildSearchIndexSegmentDrafts(docId, page, index)),
@@ -2181,7 +2043,7 @@ export function reindexDocument(docId: string): SearchReindexDocumentResult {
         insertSearchNgramsForStagedSegment(stagingJobId, { segmentId: segment.segmentId, docId, normalizedText: segment.normalizedText })
       })
     })
-    commitStagedSearchIndexForDocument(stagingJobId, docId, sourceHash, segments.length, now)
+    commitStagedSearchIndexForDocument(stagingJobId, docId, sourceHash, segments.length, now, dirtyPages)
     saveDatabase()
     markSearchIndexDirty()
     return { docId, status: 'ready', segmentCount: segments.length }
@@ -2241,11 +2103,19 @@ export function getSearchIndexStatus(docId?: string): SearchIndexStatus[] {
   const rows = docId
     ? queryAll<SearchIndexStatus>('SELECT * FROM search_index_status WHERE doc_id = ?', [docId])
     : queryAll<SearchIndexStatus>('SELECT * FROM search_index_status ORDER BY updated_at DESC LIMIT 200')
-  return rows.map((row) => ({
-    ...row,
-    statusEnvelope: statusEnvelopeFromSearchIndexStatus(row),
-    healthDiagnostics: buildSearchIndexHealthDiagnostics(row),
-  }))
+  if (docId && rows.length === 0 && hasDirtySearchPages(docId)) {
+    rows.push({ doc_id: docId, status: 'queued', source_hash: '', segment_count: 0, error_message: null, indexed_at: null, updated_at: null })
+  }
+  return rows.map((stored) => {
+    const row = stored.status === 'ready' && hasDirtySearchPages(stored.doc_id)
+      ? { ...stored, status: 'queued' as const }
+      : stored
+    return {
+      ...row,
+      statusEnvelope: statusEnvelopeFromSearchIndexStatus(row),
+      healthDiagnostics: buildSearchIndexHealthDiagnostics(row),
+    }
+  })
 }
 
 function ensureDocumentIndexed(docId: string): void {
@@ -2337,6 +2207,7 @@ function findStaleManagedTextDocIds(docIds?: string[], limit = 80): string[] {
      )
      AND ${activeDocumentCondition('d')}
      ${scopeSql}
+       AND NOT EXISTS (SELECT 1 FROM search_index_dirty_pages q WHERE q.doc_id = d.id)
        AND ${staleSearchIndexSqlCondition('sis')}
      ORDER BY d.updated_at DESC
      LIMIT ?`,
@@ -2348,12 +2219,13 @@ function checkSearchIndexForScope(docIds?: string[], options: { autoReindex?: bo
   const uniqueDocIds = uniqueIds(docIds || [])
   const scoped = uniqueDocIds.length > 0
   const staleDocIds = uniqueDocIds.length > 0
-    ? resolveActiveDocumentIds(uniqueDocIds).filter((docId) => !isUsableSearchIndexStatus(docId, getCurrentSearchIndexStatus(docId)))
+    ? resolveActiveDocumentIds(uniqueDocIds).filter((docId) => !hasDirtySearchPages(docId) && !isUsableSearchIndexStatus(docId, getCurrentSearchIndexStatus(docId)))
     : queryAll<{ id: string }>(
         `SELECT d.id
          FROM documents d
          LEFT JOIN search_index_status sis ON sis.doc_id = d.id
          WHERE ${activeDocumentCondition('d')}
+           AND NOT EXISTS (SELECT 1 FROM search_index_dirty_pages q WHERE q.doc_id = d.id)
            AND ${staleSearchIndexSqlCondition('sis')}
          ORDER BY d.updated_at DESC
          LIMIT ?`,
@@ -3420,10 +3292,9 @@ function hydrateSearchRowsText(rows: SearchHitRow[]): SearchHitRow[] {
 
   const wantedSegmentIds = new Set(rowsNeedingHydration.map((row) => row.segment_id))
   const textBySegmentId = new Map<string, { text: string; normalized_text: string; offset_map?: string | null }>()
-  const docIds = [...new Set(rowsNeedingHydration.map((row) => row.doc_id).filter(Boolean))]
-
-  for (const docId of docIds) {
-    for (const segment of loadPageSegmentsForDocument(docId)) {
+  const pagesByDoc = groupSearchPageIds(rowsNeedingHydration)
+  for (const [docId, pageIds] of pagesByDoc) {
+    for (const segment of loadCurrentSearchRowsForPages(docId, [...pageIds])) {
       if (!wantedSegmentIds.has(segment.segment_id)) continue
       textBySegmentId.set(segment.segment_id, {
         text: segment.text || '',
@@ -3456,7 +3327,67 @@ function hydrateSearchRowsText(rows: SearchHitRow[]): SearchHitRow[] {
   })
 }
 
-function buildTranslationSearchIndexSegmentDrafts(docId: string): SearchIndexSegmentDraft[] {
+function groupSearchPageIds(rows: Array<{ doc_id: string; page_id?: string | null }>): Map<string, Set<string>> {
+  const pagesByDoc = new Map<string, Set<string>>()
+  for (const { doc_id, page_id } of rows) {
+    if (!page_id) continue
+    const pages = pagesByDoc.get(doc_id) ?? new Set<string>()
+    pages.add(page_id)
+    pagesByDoc.set(doc_id, pages)
+  }
+  return pagesByDoc
+}
+
+function mergePendingPageSearchRows(
+  indexedRows: SearchHitRow[],
+  query: string,
+  docIds: string[] | undefined,
+  options?: SearchOptions,
+): { rows: SearchHitRow[]; limited: boolean } {
+  const complete = options?.exhaustive || options?.resultMode === 'all' || docIds?.length === 1
+  const maxPages = complete ? Infinity : SEARCH_PENDING_PREVIEW_PAGE_LIMIT
+  const pendingPages: Array<{ doc_id: string; page_id: string }> = []
+  for (const chunk of (docIds?.length ? chunkValues(docIds) : [[]])) {
+    const limit = complete ? -1 : maxPages + 1 - pendingPages.length
+    pendingPages.push(...queryAll<{ doc_id: string; page_id: string }>(
+      `SELECT q.doc_id, q.page_id
+       FROM search_index_dirty_pages q JOIN documents d ON d.id = q.doc_id
+       WHERE ${activeDocumentCondition('d')}
+         ${chunk.length ? `AND q.doc_id IN (${buildInClause(chunk)})` : ''}
+       ORDER BY q.rowid LIMIT ?`,
+      [...chunk, limit],
+    ))
+    if (pendingPages.length > maxPages) break
+  }
+  if (pendingPages.length === 0) return { rows: indexedRows, limited: false }
+
+  const limited = pendingPages.length > maxPages
+  const selected = pendingPages.slice(0, maxPages)
+  const dirtyPageIds = new Set(selected.map((page) => page.page_id))
+  if (limited) {
+    // Old hits from pages beyond the preview budget must also be hidden.
+    const otherCandidatePages = uniqueIds(indexedRows.map((row) => row.page_id || '').filter((id) => !dirtyPageIds.has(id)))
+    for (const chunk of chunkValues(otherCandidatePages)) {
+      queryAll<{ page_id: string }>(
+        `SELECT page_id FROM search_index_dirty_pages WHERE page_id IN (${buildInClause(chunk)})`, chunk,
+      ).forEach((page) => dirtyPageIds.add(page.page_id))
+    }
+  }
+  const current: SearchHitRow[] = []
+  for (const [docId, pageIds] of groupSearchPageIds(selected)) {
+    for (const row of loadCurrentSearchRowsForPages(docId, [...pageIds], options?.translationScope)) {
+      if (findKeywordOccurrences(row.normalized_text || row.text || '', query).length > 0) {
+        current.push({ ...row, rank: 10 })
+      }
+    }
+  }
+  return {
+    rows: mergeSearchRows(indexedRows.filter((row) => !row.page_id || !dirtyPageIds.has(row.page_id)), current),
+    limited,
+  }
+}
+
+function buildTranslationSearchIndexSegmentDrafts(docId: string, pageIds?: string[]): SearchIndexSegmentDraft[] {
   const rows = queryAll<{
     page_id: string
     page_num: number
@@ -3468,12 +3399,13 @@ function buildTranslationSearchIndexSegmentDrafts(docId: string): SearchIndexSeg
     `SELECT page_id, page_num, unit_id, block_id, unit_order, translation_text
      FROM page_translation_units
      WHERE doc_id = ?
+       ${pageIds ? `AND page_id IN (${buildInClause(pageIds)})` : ''}
        AND status = 'ready'
        AND stale = 0
        AND skipped = 0
        AND TRIM(COALESCE(translation_text, '')) <> ''
      ORDER BY page_num, unit_order`,
-    [docId],
+    [docId, ...(pageIds || [])],
   )
   return rows.map((row) => {
     const text = String(row.translation_text || '').trim()
@@ -3899,7 +3831,8 @@ export function querySearchV2(keyword: string, options?: SearchOptions): SearchG
                       s.ordinal, s.source_start, s.text, s.normalized_text, s.offset_map, 10 as rank
                FROM search_index_segments s
                WHERE ${sourceCondition}
-                 AND instr(COALESCE(s.normalized_text, s.text, ''), ?) > 0`
+                 AND instr(COALESCE(s.normalized_text, s.text, ''), ?) > 0
+                 AND NOT EXISTS (SELECT 1 FROM search_index_dirty_pages q WHERE q.page_id = s.page_id)`
     if (scopedDocIds && scopedDocIds.length > 0) {
       sql += ` AND s.doc_id IN (${buildInClause(scopedDocIds)})`
       params.push(...scopedDocIds)
@@ -3908,7 +3841,8 @@ export function querySearchV2(keyword: string, options?: SearchOptions): SearchG
     params.push(options.resultMode === 'all'
       ? Math.max(1, Math.floor(Number(limit) || 1))
       : Math.max(1000, limit * 80))
-    return withSnapshot(groupRowsByOccurrences(queryAll<SearchHitRow>(sql, params), query, options))
+    const pending = mergePendingPageSearchRows(queryAll<SearchHitRow>(sql, params), normalizedQuery, scopedDocIds, options)
+    return withSnapshot(groupRowsByOccurrences(pending.rows, query, options, pending.limited ? [SEARCH_PENDING_PREVIEW_MESSAGE] : []))
   }
 
   const staleDocIds = checkSearchIndexForScope(scopedDocIds, { autoReindex })
@@ -3972,8 +3906,10 @@ export function querySearchV2(keyword: string, options?: SearchOptions): SearchG
       )
       .filter((row) => findKeywordOccurrences(row.normalized_text || row.text || '', normalizedQuery).length > 0)
     : []
-  const matchedRows = mergeSearchRows(indexedRows, fallbackRows)
+  const pending = mergePendingPageSearchRows(mergeSearchRows(indexedRows, fallbackRows), normalizedQuery, scopedDocIds, options)
+  const matchedRows = pending.rows
   const warnings = matchedRows.length === 0 ? ['当前范围内没有可匹配的全文索引。'] : []
+  if (pending.limited) warnings.push(SEARCH_PENDING_PREVIEW_MESSAGE)
   if (staleDocIds.length > 0) {
     const staleIndexedHits = indexedRows.some((row) => staleDocIds.includes(row.doc_id))
     if (autoReindex && !!scopedDocIds) {
@@ -4064,17 +4000,19 @@ export function getDocumentSearchHits(docId: string, query: string, options?: Se
   const cached = getCachedDocumentSearchSession(cacheKey)
   if (cached) return cached
 
+  const pending = hasDirtySearchPages(docId)
   const status = getCurrentSearchIndexStatus(docId)
-  const indexReady = isUsableSearchIndexStatus(docId, status)
-  if (!indexReady) {
+  const indexReady = pending ? status?.status === 'ready' : isUsableSearchIndexStatus(docId, status)
+  if (!indexReady && !pending) {
     scheduleBackgroundReindex([docId], { reason: 'search-hit-locator' })
   }
-  let segments = indexReady ? loadSearchSegmentsForDocument(docId) : []
+  let segments = indexReady || pending ? loadSearchSegmentsForDocument(docId) : []
   if (segments.length === 0) {
     segments = loadPageSegmentsForDocument(docId)
   }
+  const currentRows = mergePendingPageSearchRows(segments.map((segment) => ({ ...segment, rank: 0 })), normalizedQuery, [docId], options)
   const hits = buildHitsFromRows(
-    segments.map((segment) => ({ ...segment, rank: 0 })),
+    currentRows.rows,
     normalizedQuery,
     resolvedLimit,
     options,

@@ -10,6 +10,7 @@ import {
   type CanonicalTranslationBlock,
 } from './translation-source'
 import { normalizeTranslationSourceText } from './translation-cache'
+import { normalizeParallelSegmentForMatch } from './parallel-translation'
 
 type JsonRecord = Record<string, unknown>
 
@@ -29,6 +30,36 @@ export interface TranslationUnitDraft {
 export interface ProtectedTranslationText {
   text: string
   placeholders: Record<string, string>
+}
+
+interface StoredTranslationUnitSource {
+  unit_id: string
+  block_id: string
+  source_text: string
+}
+
+const MAX_TRANSLATION_PARAGRAPH_CHARS = 3200
+
+export function splitTranslationParagraphs(value: string): string[] {
+  const text = value.replace(/\r\n?/g, '\n').replace(/\u2029/g, '\n\n').trim()
+  if (!text) return []
+  const boundary = /\n[ \t]*\n/.test(text) ? /\n[ \t]*\n+/ : /\n+/
+  return text.split(boundary).flatMap((part) => {
+    const chunks: string[] = []
+    let paragraph = part.trim()
+    while (paragraph.length > MAX_TRANSLATION_PARAGRAPH_CHARS) {
+      let end = MAX_TRANSLATION_PARAGRAPH_CHARS
+      const prefix = paragraph.slice(0, end)
+      const punctuation = Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('！'), prefix.lastIndexOf('？'), prefix.lastIndexOf('. '))
+      const breakAt = punctuation > end / 2 ? punctuation + 1 : Math.max(prefix.lastIndexOf('\n'), prefix.lastIndexOf(' '))
+      if (breakAt > end / 2) end = breakAt
+      if (/[\uD800-\uDBFF]/.test(paragraph[end - 1] || '')) end -= 1
+      chunks.push(paragraph.slice(0, end).trim())
+      paragraph = paragraph.slice(end).trim()
+    }
+    if (paragraph) chunks.push(paragraph)
+    return chunks
+  })
 }
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -98,7 +129,10 @@ function getStableBlockId(pageId: string, block: CanonicalTranslationBlock, bloc
   return `tb_${fnv1aTranslationHash(fingerprint)}`
 }
 
-export function buildTranslationUnitDrafts(page: Pick<DocumentPage, 'id' | 'page_num' | 'ocr_result' | 'proofed_text' | 'ocr_text'>): TranslationUnitDraft[] {
+export function buildTranslationUnitDrafts(
+  page: Pick<DocumentPage, 'id' | 'page_num' | 'ocr_result' | 'proofed_text' | 'ocr_text'>,
+  savedTextUnits: StoredTranslationUnitSource[] = [],
+): TranslationUnitDraft[] {
   const blocks = getCanonicalTranslationBlocksFromOcrResult(page.ocr_result)
   const drafts = blocks.map((block, blockIndex): TranslationUnitDraft | null => {
     const sourceText = normalizeTranslationSourceText(getCanonicalTranslationBlockText(block))
@@ -119,18 +153,41 @@ export function buildTranslationUnitDrafts(page: Pick<DocumentPage, 'id' | 'page
     }
   }).filter((unit): unit is TranslationUnitDraft => unit !== null)
 
-  if (drafts.length > 0) {
-    return drafts
-      .sort((left, right) => left.order - right.order || left.blockIndex - right.blockIndex)
-      .map((unit, order) => ({ ...unit, order }))
-  }
+  const ordered = drafts.sort((left, right) => left.order - right.order || left.blockIndex - right.blockIndex)
+    .map((unit, order) => ({ ...unit, order }))
+  const proof = String(page.proofed_text || '').trim()
+  const source = proof || String(page.ocr_text || '').trim()
+  const comparable = normalizeParallelSegmentForMatch(source)
+  const body = ordered.filter((unit) => !unit.skipped)
+  if (ordered.length && (!proof || [ordered, body].some((items) =>
+    normalizeParallelSegmentForMatch(items.map((item) => item.sourceText).join('')) === comparable,
+  ))) return ordered
 
-  const fallbackText = normalizeTranslationSourceText(String(page.proofed_text || page.ocr_text || ''))
-  if (!fallbackText) return []
-  return fallbackText.split(/\n+/).map((sourceText, index) => {
-    const blockId = `fallback_${index}`
+  const paragraphs = splitTranslationParagraphs(source)
+  const saved = savedTextUnits.filter((unit) => /^(?:fallback_|paragraph_)/.test(unit.block_id))
+  // Existing line-level caches stay usable when they still cover the entire source.
+  const useSavedBoundaries = saved.length > 0 && saved.every((unit) => unit.source_text.length <= MAX_TRANSLATION_PARAGRAPH_CHARS)
+    && normalizeParallelSegmentForMatch(saved.map((unit) => unit.source_text).join('')) === comparable
+  const segments = useSavedBoundaries ? saved.map((unit) => unit.source_text) : paragraphs
+  const matchingBody = body.length === segments.length && body.every((unit, index) => {
+    const original = normalizeParallelSegmentForMatch(unit.sourceText)
+    return !segments.some((segment, paragraphIndex) => paragraphIndex !== index && normalizeParallelSegmentForMatch(segment) === original)
+  }) ? body : []
+  const consumed = new Set<string>()
+  return segments.map((sourceText, index) => {
+    const key = normalizeParallelSegmentForMatch(sourceText)
+    const savedUnit = (useSavedBoundaries ? saved[index] : saved.find((unit) =>
+      !consumed.has(unit.unit_id) && normalizeParallelSegmentForMatch(unit.source_text) === key,
+    ))
+    const matchingUnit = matchingBody[index] || body.find((unit) =>
+      !consumed.has(unit.id) && normalizeParallelSegmentForMatch(unit.sourceText) === key,
+    )
+    const blockId = savedUnit?.block_id || matchingUnit?.blockId || `paragraph_${fnv1aTranslationHash(key)}_${index}`
+    const id = savedUnit?.unit_id || matchingUnit?.id || `tu_${fnv1aTranslationHash(`${page.id}|${blockId}`)}`
+    consumed.add(id)
+    const keepLayout = matchingUnit && normalizeParallelSegmentForMatch(matchingUnit.sourceText) === key
     return {
-      id: `tu_${fnv1aTranslationHash(`${page.id}|${blockId}`)}`,
+      id,
       blockId,
       blockIndex: index,
       order: index,
@@ -138,8 +195,8 @@ export function buildTranslationUnitDrafts(page: Pick<DocumentPage, 'id' | 'page
       sourceText,
       sourceHash: fnv1aTranslationHash(sourceText),
       skipped: false,
-      sourceRect: null,
-      sourceIndex: index,
+      sourceRect: keepLayout ? matchingUnit.sourceRect : null,
+      sourceIndex: keepLayout ? matchingUnit.sourceIndex : null,
     }
   })
 }
@@ -214,13 +271,13 @@ export function parseTranslationUnitOutput(value: string): Map<string, string> {
 }
 
 export function joinTranslationUnits(
-  units: Array<Pick<TranslationUnitV1, 'sourceText' | 'translationText' | 'skipped'>>,
+  units: Array<Pick<TranslationUnitV1, 'sourceText' | 'translationText' | 'skipped' | 'status' | 'stale'>>,
   side: 'source' | 'translation',
 ): string {
   return units
     .map((unit) => side === 'source'
       ? unit.sourceText
-      : String(unit.translationText || (unit.skipped ? unit.sourceText : '')).trim())
+      : unit.skipped ? unit.sourceText : unit.status === 'ready' && !unit.stale ? unit.translationText.trim() : '')
     .filter(Boolean)
     .join('\n')
     .trim()

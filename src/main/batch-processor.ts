@@ -21,6 +21,7 @@ import {
   cancelLegacyBatchTask,
   completeLegacyBatchItem,
   failLegacyBatchItem,
+  forgetLegacyBatchClaim,
   hasActiveLegacyBatchClaim,
   pauseLegacyBatchTask,
   releaseAllLegacyBatchClaims,
@@ -29,13 +30,15 @@ import {
   startLegacyBatchItem,
 } from './task-batch-compat'
 import { bridgeLegacyBatchQueue } from './task-scheduler'
+import { isDocumentOcrScheduled, RECOVERABLE_BATCH_OCR_PREFIX, runRestoredDocumentBatchOcr } from './ipc/ocr'
 import { getActiveLibraryProjectId } from './library-projects'
 import type { OcrPageResult } from './ocr'
-import type { BatchJob, BatchProgressEvent, Document, DocumentPage, PageOcrOptions } from '../shared/types'
+import type { BatchJob, BatchOcrOptions, BatchProgressEvent, Document, DocumentPage, PageOcrOptions, TaskClaim } from '../shared/types'
 
 type BatchDocumentRow = Document
 type BatchPageRow = DocumentPage
 type JsonRecord = Record<string, unknown>
+type RestoredDocumentOcrOptions = Pick<BatchOcrOptions, 'engine' | 'visionProfileId'>
 
 export interface BatchQueueResumeSummary {
   resumedJobs: number
@@ -219,6 +222,8 @@ function clearDeferredPdfPageRecordMarker(docId: string): void {
 class BatchProcessor {
   private jobs = new Map<string, BatchJob>()
   private queueItemIdsByJob = new Map<string, Map<string, string>>()
+  private recoveredJobs = new Set<string>()
+  private restoredDocumentOcrOptionsByJob = new Map<string, RestoredDocumentOcrOptions>()
   private activeControllers = new Set<AbortController>()
   private activeControllersByJob = new Map<string, Set<AbortController>>()
   private activeJobRuns = new Set<Promise<void>>()
@@ -473,39 +478,23 @@ class BatchProcessor {
     return this.queueItemIdsByJob.get(job.id)?.get(docId) || null
   }
 
-  private updateQueueItemStatus(job: BatchJob, docId: string, status: 'processing' | 'completed' | 'failed', errorMessage?: string): void {
-    const itemId = this.getQueueItemId(job, docId)
-    if (!itemId) return
-    if (status === 'processing') {
-      startLegacyBatchItem(itemId, `batch-processor:${job.id}`)
-      return
+  private updateQueueItemStatus(itemId: string | null, claim: TaskClaim | undefined, status: 'completed' | 'failed', errorMessage?: string): void {
+    if (!itemId || !claim) return
+    const leaseToken = claim.leaseToken
+    try {
+      if (status === 'completed') {
+        completeLegacyBatchItem(itemId, { message: errorMessage, leaseToken })
+      } else {
+        failLegacyBatchItem(itemId, { errorMessage: errorMessage || 'OCR 处理失败', recoverable: true, leaseToken })
+      }
+    } catch (error) {
+      console.warn('[Batch] Could not finalize the persisted OCR item', error)
     }
-    if (status === 'completed') {
-      completeLegacyBatchItem(itemId, { message: errorMessage })
-      return
-    }
-    failLegacyBatchItem(itemId, { errorMessage: errorMessage || 'OCR 处理失败', recoverable: true })
   }
 
-  private resetQueueItemForResume(job: BatchJob, docId: string): void {
-    const itemId = this.getQueueItemId(job, docId)
+  private resetQueueItemForResume(itemId: string | null, claim: TaskClaim | undefined, docId: string): void {
     const now = new Date().toISOString()
-    if (itemId) {
-      if (hasActiveLegacyBatchClaim(itemId)) {
-        releaseLegacyBatchItem(itemId)
-      } else {
-        run(
-          `UPDATE batch_queue
-           SET status = 'pending',
-               progress = 0,
-               error_message = NULL,
-               started_at = NULL,
-               completed_at = NULL
-           WHERE id = ?`,
-          [itemId],
-        )
-      }
-    }
+    if (itemId && claim) releaseLegacyBatchItem(itemId, { leaseToken: claim.leaseToken })
     run(
       `UPDATE pages
        SET ocr_status = 'pending'
@@ -527,8 +516,8 @@ class BatchProcessor {
   }
 
   private reconcileFinishedQueueItems(): number {
-    const ids = queryAll<{ id: string }>(
-      `SELECT b.id
+    const results = queryAll<{ id: string; doc_id: string; error_message: string | null }>(
+      `SELECT b.id, b.doc_id, d.error_message
        FROM batch_queue b
        INNER JOIN documents d ON d.id = b.doc_id
        WHERE b.status IN ('pending', 'processing')
@@ -544,33 +533,27 @@ class BatchProcessor {
                AND ${pageContentAvailableCondition('p')}
            ) >= COALESCE(d.page_count, 0)
          )`,
-    ).map((row) => row.id).filter(Boolean)
-    if (ids.length === 0) return 0
-
-    const now = new Date().toISOString()
-    for (let index = 0; index < ids.length; index += 200) {
-      const chunk = ids.slice(index, index + 200)
-      const placeholders = chunk.map(() => '?').join(', ')
-      run(
-        `UPDATE batch_queue
-         SET status = 'completed',
-             progress = 100,
-             error_message = NULL,
-             completed_at = COALESCE(completed_at, ?)
-         WHERE id IN (${placeholders})`,
-        [now, ...chunk],
-      )
+    )
+    let finished = 0
+    for (const row of results) {
+      if (isDocumentOcrScheduled(row.doc_id) || hasActiveLegacyBatchClaim(row.id)) continue
+      try {
+        const claim = startLegacyBatchItem(row.id, 'batch-recovery', { recoverInterrupted: true })
+        completeLegacyBatchItem(row.id, { message: row.error_message || undefined, leaseToken: claim.leaseToken })
+        finished += 1
+      } catch (error) {
+        console.warn('[Batch] Could not reconcile a finished OCR item', error)
+      }
     }
-    scheduleDatabaseSave()
-    return ids.length
+    return finished
   }
 
   resumePendingQueueFromDatabase(): BatchQueueResumeSummary {
     if (this.shuttingDown) {
       return { resumedJobs: 0, resumedItems: 0, completedItems: 0, skippedItems: 0 }
     }
-    const completedItems = this.reconcileFinishedQueueItems()
     bridgeLegacyBatchQueue()
+    const completedItems = this.reconcileFinishedQueueItems()
     const skippedItems = queryAll<{ id: string }>(
       `SELECT b.id
        FROM batch_queue b
@@ -588,7 +571,11 @@ class BatchProcessor {
       `SELECT b.id, b.batch_id, b.doc_id, b.batch_size
        FROM batch_queue b
        INNER JOIN documents d ON d.id = b.doc_id
+       INNER JOIN task_items ti ON ti.idempotency_key = 'legacy:batch_queue:' || b.id
+       INNER JOIN task_jobs j ON j.id = ti.job_id
        WHERE b.status IN ('pending', 'processing')
+         AND ti.status IN ('queued', 'running')
+         AND j.status IN ('queued', 'running')
          AND COALESCE(d.import_status, '') <> 'deleting'
          AND EXISTS (
            SELECT 1 FROM library_project_documents project_scope
@@ -601,8 +588,11 @@ class BatchProcessor {
 
     const groups = new Map<string, BatchQueueResumeRow[]>()
     rows.forEach((row) => {
+      if (isDocumentOcrScheduled(row.doc_id) || hasActiveLegacyBatchClaim(row.id)) return
       const batchId = String(row.batch_id || 'default')
-      groups.set(batchId, [...(groups.get(batchId) || []), row])
+      const group = groups.get(batchId)
+      if (group) group.push(row)
+      else groups.set(batchId, [row])
     })
 
     let resumedJobs = 0
@@ -615,14 +605,25 @@ class BatchProcessor {
         if (!queueItemIdsByDocId.has(item.doc_id)) queueItemIdsByDocId.set(item.doc_id, item.id)
       })
       const batchSize = Math.max(1, Number(items[0]?.batch_size || 5) || 5)
-      const taskJobId = queryOne<{ id: string }>(
-        'SELECT id FROM task_jobs WHERE kind = ? AND idempotency_key = ?',
+      const taskJob = queryOne<{ id: string; settings_snapshot_json: string }>(
+        'SELECT id, settings_snapshot_json FROM task_jobs WHERE kind = ? AND idempotency_key = ?',
         ['ocr.batch', `legacy:batch_queue:${batchId}`],
-      )?.id
+      )
+      if (!taskJob || this.jobs.get(taskJob.id)?.status === 'running') return
+      this.jobs.delete(taskJob.id)
       const job = this.createJob(docIds, batchSize, {
-        id: taskJobId || `resume_${batchId}`,
+        id: taskJob.id,
         queueItemIdsByDocId,
       })
+      this.recoveredJobs.add(job.id)
+      if (batchId.startsWith(RECOVERABLE_BATCH_OCR_PREFIX)) {
+        const snapshot = parseJsonRecord(taskJob.settings_snapshot_json)
+        const engine = snapshot?.engine
+        this.restoredDocumentOcrOptionsByJob.set(job.id, {
+          engine: engine === 'vision_model' || engine === 'hybrid' || engine === 'paddle' ? engine : undefined,
+          visionProfileId: typeof snapshot?.visionProfileId === 'string' ? snapshot.visionProfileId : undefined,
+        })
+      }
       resumedJobs += 1
       resumedItems += docIds.length
       void this.startJob(job.id)
@@ -680,6 +681,8 @@ class BatchProcessor {
       this.processing = [...this.jobs.values()].some((item) => item.status === 'running')
       this.sendProgress(job)
       this.queueItemIdsByJob.delete(job.id)
+      this.recoveredJobs.delete(job.id)
+      this.restoredDocumentOcrOptionsByJob.delete(job.id)
     }
   }
 
@@ -687,14 +690,44 @@ class BatchProcessor {
     for (const docId of docIds) {
       if (job.status !== 'running' || this.shuttingDown) return
       await globalOcrDocumentWindow.runForDocument(docId, getOcrDocumentConcurrency(), async () => {
+      if (job.status !== 'running' || this.shuttingDown || isDocumentOcrScheduled(docId)) return
+      const itemId = this.getQueueItemId(job, docId)
+      const queueStatus = itemId ? queryOne<{ status: string }>('SELECT status FROM batch_queue WHERE id = ?', [itemId])?.status : undefined
+      if (itemId && (hasActiveLegacyBatchClaim(itemId) || (queueStatus !== 'pending' && queueStatus !== 'processing'))) return
       const controller = new AbortController()
       this.activeControllers.add(controller)
       const jobControllers = this.activeControllersByJob.get(job.id) || new Set<AbortController>()
       jobControllers.add(controller)
       this.activeControllersByJob.set(job.id, jobControllers)
+      let claim: TaskClaim | undefined
+      let leaseLost = false
 
       try {
-        this.updateQueueItemStatus(job, docId, 'processing')
+        if (itemId) {
+          claim = startLegacyBatchItem(itemId, `batch-processor:${job.id}`, {
+            recoverInterrupted: this.recoveredJobs.has(job.id),
+            onLeaseLost: () => {
+              leaseLost = true
+              controller.abort()
+            },
+          })
+        }
+        const restoredOptions = this.restoredDocumentOcrOptionsByJob.get(job.id)
+        if (restoredOptions && this.mainWindow && !this.mainWindow.isDestroyed()) {
+          const result = await runRestoredDocumentBatchOcr(
+            { sender: this.mainWindow.webContents }, docId, job.docIds.length,
+            () => job.processedCount + job.failedCount, controller, restoredOptions,
+          )
+          if (leaseLost || job.status === ('canceled' as BatchJob['status'])) return
+          if (controller.signal.aborted && !result.timedOut) {
+            if (itemId && claim) releaseLegacyBatchItem(itemId, { leaseToken: claim.leaseToken })
+            return
+          }
+          if (result.success) job.processedCount += 1
+          else job.failedCount += 1
+          this.updateQueueItemStatus(itemId, claim, result.success ? 'completed' : 'failed', result.errorMessage)
+          return
+        }
         run(
           'UPDATE documents SET ocr_status = ?, import_status = ?, metadata_status = ?, updated_at = ? WHERE id = ?',
           ['processing', 'processing', 'pending', new Date().toISOString(), docId],
@@ -716,7 +749,7 @@ class BatchProcessor {
           )
           scheduleDatabaseSave()
           job.failedCount += 1
-          this.updateQueueItemStatus(job, docId, 'failed', ZERO_PAGE_OCR_ERROR)
+          this.updateQueueItemStatus(itemId, claim, 'failed', ZERO_PAGE_OCR_ERROR)
           this.sendProgress(job)
           return
         }
@@ -729,7 +762,7 @@ class BatchProcessor {
           ])
           scheduleDatabaseSave()
           job.processedCount += 1
-          this.updateQueueItemStatus(job, docId, 'completed')
+          this.updateQueueItemStatus(itemId, claim, 'completed')
           this.sendProgress(job)
           return
         }
@@ -870,11 +903,19 @@ class BatchProcessor {
         }
 
         job.processedCount += 1
-        this.updateQueueItemStatus(job, docId, 'completed', reviewMessage || undefined)
+        this.updateQueueItemStatus(itemId, claim, 'completed', reviewMessage || undefined)
       } catch (error) {
-        if (job.status === 'canceled') return
-        if (this.shuttingDown || isOcrAbortError(error)) {
-          this.resetQueueItemForResume(job, docId)
+        if (leaseLost || (job.status as BatchJob['status']) === 'canceled') return
+        if (itemId && !claim) {
+          console.warn('[Batch] Could not claim the queued OCR item', error)
+          return
+        }
+        if (this.shuttingDown || controller.signal.aborted || isOcrAbortError(error)) {
+          try {
+            this.resetQueueItemForResume(itemId, claim, docId)
+          } catch (releaseError) {
+            console.warn('[Batch] Could not release the OCR item for resume', releaseError)
+          }
           return
         }
         console.error(`[Batch] Document processing failed: ${docId}`, error)
@@ -888,15 +929,15 @@ class BatchProcessor {
           docId,
         ])
         scheduleDatabaseSave()
-        this.updateQueueItemStatus(job, docId, 'failed', errorMessage)
+        this.updateQueueItemStatus(itemId, claim, 'failed', errorMessage)
       } finally {
+        if (itemId && claim) forgetLegacyBatchClaim(itemId, claim.leaseToken)
         this.activeControllers.delete(controller)
         const controllers = this.activeControllersByJob.get(job.id)
         controllers?.delete(controller)
         if (controllers?.size === 0) this.activeControllersByJob.delete(job.id)
+        this.sendProgress(job)
       }
-
-      this.sendProgress(job)
       })
     }
   }

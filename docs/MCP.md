@@ -56,13 +56,13 @@ npm run mcp -- --data-dir "<你的数据目录>" --mcp-token "<令牌>"
 
 | Tool | 作用 |
 |------|------|
-| `library_search` | 全库 **关键词** 检索（默认 **compact**：标题/页码/短摘录/`ref`；`detail:"full"` 才带完整 locator） |
+| `library_search` | 全库关键词检索，`translationScope` 可选 `all`、`source` 或 `translation`。用 `detail:"full"` 获取完整 locator。 |
 | `vector_search` | **语义/向量** 检索（需用户在软件内建过向量索引；主题描述优于整词匹配；可用 `docId` 限定单篇文献走索引快速路径） |
 | `vector_index_stats` | 向量索引状态（模型、段数、排队，不含密钥） |
 | `list_documents` | 文献列表（精简元数据，无本地路径） |
 | `get_document` | 元数据、当前归档文件名和标签。用 `includePages:true` 获取页清单 |
 | `get_document_toc` | 文献目录（章节标题 + 页码），配合 `get_page_text` 按章阅读 |
-| `get_page_text` | 页正文（默认不含 content hash） |
+| `get_page_text` | 默认读取页正文。`textKind:"translation"` 读取已保存的译文，`textKind:"parallel"` 读取对应的原文和译文段落。 |
 | `resolve_evidence` | 出处解析（需 full locator；日常阅读优先 `get_page_text`） |
 | `list_excerpts` | 用户在软件里保存的**摘录/笔记**（可按 `docId` 或关键词过滤，只读） |
 | `list_folders` / `list_tags` | 文件夹与标签 |
@@ -74,7 +74,7 @@ npm run mcp -- --data-dir "<你的数据目录>" --mcp-token "<令牌>"
 
 ### 查资料、起草和整理
 
-1. 用 `library_search` 找资料，再用 `get_page_text` 核对要引用的页。写作时随观点保留文献标题与页码。
+1. 用 `library_search` 找资料，再用 `get_page_text` 核对要引用的页。只查译文时传入 `translationScope:"translation"`。逐段核对时传入 `textKind:"parallel"`。如返回 `nextParagraphOffset`，可用它作为下一次读取同一页的 `paragraphOffset`。写作时随观点保留文献标题与页码。
 2. 整理时先读取现有文件夹和标签。示例参数将一篇文献加入「史料 / 清代」，并添加「书院」标签。
 
 ```json

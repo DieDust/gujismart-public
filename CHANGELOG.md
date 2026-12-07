@@ -1,5 +1,75 @@
 # 更新日志 / Changelog
 
+## 1.2.38 - 2026-12-07
+
+### 中文
+
+- 修复批量 OCR 长时间运行后被重复领取的问题。PDF 识别会显示飞桨排队、识别和保存状态，续跑沿用已保存的页和校对内容。
+- 混合 PDF 优先提取可读文本，尽量只提交需识别的页面。OCR 正文分批入库，全文索引在后台按改动页更新。
+- 导入文件夹时保留子目录。AI 可按规则整理标题、文件名、文件夹与标签，方案可以预览、审核或丢弃。外部 AI 可通过 MCP 提交待审整理方案。
+- 阅读器支持逐段对照原文和译文，每本书可使用独立术语表。已保存的译文可以检索。
+- Windows x64 提供 `GujiSmart-1.2.38-Setup-x64.exe` 安装版与 `GujiSmart-1.2.38-Portable-x64.exe` 便携版。升级沿用现有文库和数据目录。
+
+### English
+
+- Fix batch OCR tasks being claimed again during long runs. PDF OCR reports provider queueing, recognition, and saving. Resumed tasks retain saved pages and proofreading.
+- Extract readable text from mixed PDFs and submit only pages that need recognition when possible. OCR text is saved in batches, and the full-text index updates changed pages in the background.
+- Preserve subfolders when importing a directory. Use AI and rules to organize titles, filenames, folders, and tags. Preview, review, or discard proposals. External assistants can submit proposals for review through MCP.
+- Read source text and translations side by side by paragraph, with a glossary for each book. Saved translations are searchable.
+- Windows x64 builds include `GujiSmart-1.2.38-Setup-x64.exe` and `GujiSmart-1.2.38-Portable-x64.exe`. Upgrades retain the existing library and data directory.
+
+## 1.2.38-beta.9 - 2026-12-07
+
+### 中文
+
+- 批量 OCR 在识别期间持续更新任务租约。恢复任务会跳过仍在运行的文献，窗口关闭前未完成的任务可以在下次打开时继续。
+- PDF 续跑显示飞桨排队、识别和结果保存状态。普通混合 PDF 优先只提交剩余页面，沿用已经保存的文字和校对。
+
+### English
+
+- Batch OCR renews its task leases during recognition. Recovery skips documents that are still running and resumes interrupted work when the app reopens.
+- Resumed PDF OCR shows provider queueing, recognition, and result-saving status. For standard mixed PDFs it uploads only the remaining pages when possible and keeps saved text and proofreading.
+
+## 1.2.38-beta.8 - 2026-12-07
+
+### 中文
+
+- 飞桨提交队列繁忙时，显示本次尚未受理和预计重试时间。
+- 被拒绝的分片在等待重试时释放本地 OCR 名额。服务恢复受理后，其他文献有机会先提交，已受理的任务继续查询原任务。
+
+### English
+
+- When PaddleOCR's submission queue is busy, show that the request is awaiting acceptance and display the retry countdown.
+- Release local OCR capacity while waiting to retry a rejected chunk. Other documents can submit after the pause, and accepted jobs continue to be queried using their original IDs.
+
+## 1.2.38-beta.7 - 2026-12-07
+
+### 中文
+
+- 分开显示 PDF 分片的本地排队、上传受理、飞桨排队、识别、下载和保存状态。进度栏持续更新等待时长，并显示实际保存的页数。
+- 普通混合 PDF 直接保存可提取的文字层，将需要识别的页面合成一份或按限额分片提交。
+- 提交失败后的等待会释放本地上传通道，已受理的任务继续查询原有任务。
+
+### English
+
+- Show separate stages for local queues, submission, provider queues, recognition, result downloads, and saving. Progress displays elapsed wait time and the number of saved pages.
+- Save readable text from mixed PDFs directly and submit the remaining pages together or in batches within the size and page limits.
+- Release the local upload lane during retry delays and continue polling jobs the provider has accepted.
+
+## 1.2.38-beta.6 - 2026-12-07
+
+### 中文
+
+- OCR 先分批保存正文。已保存的页面可阅读和检索，其余页面继续识别。
+- 全文索引在后台按改动页更新，适用于 OCR、校对和译文。关闭软件后，待更新的页面会在下次打开时继续处理。
+- 缩小检索时读取上下文的范围。现有文库、原文和校对数据可直接沿用。
+
+### English
+
+- OCR saves text in batches. Saved pages are available for reading and search while recognition continues for the remaining pages.
+- The background full-text index updates changed pages after OCR, proofreading, and translation. Pending updates resume when the app reopens.
+- Search loads context from the relevant pages. Existing libraries, originals, and proofreading data carry forward.
+
 ## 1.2.37 - 2026-12-04
 
 ### 中文

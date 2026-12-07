@@ -258,6 +258,14 @@ function findSavedProfileId(profiles: LlmProviderProfile[] | undefined, provider
 }
 
 const PADDLE_OCR_APPLY_URL = 'https://aistudio.baidu.com/paddleocr'
+const PADDLE_OCR_TOKEN_STATUS = {
+  active: { label: '当前使用', color: 'green' },
+  quota_exhausted: { label: '飞桨返回额度受限', color: 'orange' },
+  rate_limited: { label: '限流冷却中', color: 'gold' },
+  invalid: { label: 'Token 无效', color: 'red' },
+  ready: { label: '待命', color: 'default' },
+  disabled: { label: '已停用', color: 'default' },
+}
 const PADDLE_OCR_OFFICIAL_URL = 'https://www.paddleocr.ai/'
 const DEEPSEEK_APPLY_URL = 'https://platform.deepseek.com/'
 const VOLCENGINE_ARK_QUICKSTART_URL = 'https://www.volcengine.com/docs/82379/1399008'
@@ -599,7 +607,9 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [localPaddleDownloadProgress, setLocalPaddleDownloadProgress] = useState<LocalPaddleOcrDownloadProgress | null>(null)
   const [paddleOcrModelOptions, setPaddleOcrModelOptions] = useState<string[]>([...BUILT_IN_PADDLE_OCR_MODELS])
   const [paddleOcrModelsLoading, setPaddleOcrModelsLoading] = useState(false)
-  const [paddleOcrTokenPool, setPaddleOcrTokenPool] = useState<PaddleOcrTokenPoolState>({ entries: [], activeTokenId: null, configuredCount: 0, enabledCount: 0 })
+  const [paddleOcrTokenPool, setPaddleOcrTokenPool] = useState<PaddleOcrTokenPoolState>({
+    entries: [], activeTokenId: null, configuredCount: 0, enabledCount: 0, usageDay: '',
+  })
   const [paddleOcrTokenBusy, setPaddleOcrTokenBusy] = useState(false)
   const [mcpSetup, setMcpSetup] = useState<McpSetupInfo | null>(null)
   const [mcpBusy, setMcpBusy] = useState(false)
@@ -644,6 +654,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const watchedVisionOcrApiKey = Form.useWatch('vision_ocr_api_key', form)
   const watchedVisionOcrModel = Form.useWatch('vision_ocr_model', form)
   const watchedVisionOcrUseLlmConfig = Form.useWatch('vision_ocr_use_llm_config', form)
+  const watchedPaddleOcrModel = Form.useWatch('ocr_async_model', form)
   const databaseCompactionWorthwhile = isDatabaseCompactionWorthwhile(databaseDiagnostics)
   const databaseLockStatusDisplay = getDatabaseLockStatusDisplay(databaseLockDiagnostics?.status)
   const likelyDatabaseOwnerIds = new Set(databaseLockDiagnostics?.likelyOwners.map((activity) => activity.id) || [])
@@ -1178,6 +1189,30 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     return () => window.clearInterval(timer)
   }, [activeSettingsSection, hydrateEmbeddingFormFromStats, refreshEmbeddingStats])
 
+  useEffect(() => {
+    if (activeSettingsSection !== 'ocr' || selectedOcrProviderId !== 'paddle' || paddleOcrTokenBusy) return
+    let active = true
+    let refreshing = false
+    const refresh = async () => {
+      if (refreshing) return
+      refreshing = true
+      try {
+        const state = await window.api.getPaddleOcrTokenPool()
+        if (active) setPaddleOcrTokenPool(state)
+      } catch {
+        // Keep the last successful read available while the database is busy.
+      } finally {
+        refreshing = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 15_000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeSettingsSection, paddleOcrTokenBusy, selectedOcrProviderId])
+
   const ensureMcpSetupEnabled = useCallback(async (): Promise<McpSetupInfo> => {
     let setup = mcpSetup
     if (!setup?.enabled) {
@@ -1704,6 +1739,17 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       message.success(`Token 已加入轮询池，当前共 ${state.configuredCount} 个`)
     } catch (error: unknown) {
       message.error(getErrorMessage(error, '添加 PaddleOCR Token 失败'))
+    } finally {
+      setPaddleOcrTokenBusy(false)
+    }
+  }
+
+  const handleRefreshPaddleOcrUsage = async () => {
+    setPaddleOcrTokenBusy(true)
+    try {
+      setPaddleOcrTokenPool(await window.api.getPaddleOcrTokenPool())
+    } catch (error: unknown) {
+      message.error(getErrorMessage(error, '读取飞桨 OCR 用量失败'))
     } finally {
       setPaddleOcrTokenBusy(false)
     }
@@ -2542,16 +2588,8 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       <Alert
         type="info"
         showIcon
-        message="用于 OCR 文字识别，支持多 Token 自动接力"
-        description={(
-          <Space direction="vertical" size={4}>
-            <Text type="secondary">飞桨 PaddleOCR API Token 可在飞桨 AI Studio 的 PaddleOCR 服务页申请。</Text>
-            <Text type="secondary">软件会连续使用当前 Token。若接口返回「请求频率过高」(429 限流)，只短暂冷却约 90 秒，并不是当日额度用完；真正额度用尽才会标记「今日额度已用完」并当天改用后面的 Token。Token 无效会一直跳过，直到你重新启用或替换。长 PDF 最多按 100 页分段，成功分段立即保存，只重试失败分段。</Text>
-            <a href={PADDLE_OCR_APPLY_URL} target="_blank" rel="noreferrer">
-              <LinkOutlined /> 前往申请飞桨 PaddleOCR API
-            </a>
-          </Space>
-        )}
+        message="支持多 Token 自动接力"
+        description="请求过于频繁时短暂冷却。遇到飞桨的当日额度限制时，改用下一个可用的 Token。"
       />
       <Form.Item label="添加 API Token" name="paddleocr_api_key" extra={credentialHints.paddleocr_api_key || 'Token 只会加密保存在本机；重复 Token 不会再次添加。'}>
         <Input.Password
@@ -2561,6 +2599,28 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
           suffix={<Button type="link" size="small" loading={paddleOcrTokenBusy} onClick={() => void handleAddPaddleOcrToken()}>添加</Button>}
         />
       </Form.Item>
+      <div className="settings-provider-header">
+        <Text strong>API Token 与用量</Text>
+        <Space wrap>
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            loading={paddleOcrTokenBusy}
+            onClick={() => void handleRefreshPaddleOcrUsage()}
+          >
+            刷新用量
+          </Button>
+          <a href={PADDLE_OCR_APPLY_URL} target="_blank" rel="noreferrer">
+            <LinkOutlined /> 飞桨额度与令牌
+          </a>
+        </Space>
+      </div>
+      <Text type="secondary">
+        飞桨的标准额度为每账号、每模型每日 20,000 页，同账号的 Token 共用额度。登录飞桨后点「API」可查看实际用量和上限。
+      </Text>
+      <Text type="secondary">
+        本机今日用量按本版本成功收到的识别结果统计{paddleOcrTokenPool.usageDay ? `（${paddleOcrTokenPool.usageDay}）` : ''}。
+      </Text>
       <List
         size="small"
         bordered
@@ -2568,45 +2628,45 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
         locale={{ emptyText: '尚未添加 PaddleOCR API Token' }}
         dataSource={paddleOcrTokenPool.entries}
         renderItem={(entry) => {
-          const statusLabel = entry.status === 'active'
-            ? '当前使用'
-            : entry.status === 'quota_exhausted'
-              ? '今日额度已用完'
-              : entry.status === 'rate_limited'
-                ? '限流冷却中'
-                : entry.status === 'invalid'
-                  ? 'Token 无效'
-                  : '待命'
-          const statusColor = entry.status === 'active'
-            ? 'green'
-            : entry.status === 'quota_exhausted'
-              ? 'orange'
-              : entry.status === 'rate_limited'
-                ? 'gold'
-                : entry.status === 'invalid'
-                  ? 'red'
-                  : 'default'
+          const currentModel = resolvePaddleOcrModel(watchedPaddleOcrModel)
+          const currentUsage = entry.todayUsage.find(({ model }) => model === currentModel)
+          const displayedUsage = [
+            currentUsage || { model: currentModel, pages: 0 },
+            ...entry.todayUsage.filter(({ model }) => model !== currentModel),
+          ]
+          const status = PADDLE_OCR_TOKEN_STATUS[entry.enabled ? entry.status : 'disabled']
           return (
             <List.Item
               actions={[
                 <Switch
                   key="enabled"
                   size="small"
+                  disabled={paddleOcrTokenBusy}
                   checked={entry.enabled}
                   checkedChildren="启用"
                   unCheckedChildren="停用"
                   onChange={(enabled) => void handleSetPaddleOcrTokenEnabled(entry.id, enabled)}
                 />,
                 <Popconfirm key="delete" title="删除这个 Token？删除后无法恢复。" onConfirm={() => void handleRemovePaddleOcrToken(entry.id)}>
-                  <Button type="text" danger size="small" icon={<DeleteOutlined />} aria-label={`删除 ${entry.label}`} />
+                  <Button type="text" danger size="small" disabled={paddleOcrTokenBusy} icon={<DeleteOutlined />} aria-label={`删除 ${entry.label}`} />
                 </Popconfirm>,
               ]}
             >
               <List.Item.Meta
-                title={<Space size={8}><Text>{entry.label}</Text><Tag color={statusColor}>{statusLabel}</Tag></Space>}
-                description={entry.lastError
-                  ? `末四位 ${entry.last4} · ${entry.lastError}`
-                  : `末四位 ${entry.last4}${entry.primary ? ' · 兼容原有配置' : ''}`}
+                title={<Space size={8} wrap><Text>{entry.label}</Text><Tag color={status.color}>{status.label}</Tag></Space>}
+                description={(
+                  <Space direction="vertical" size={3}>
+                    <Text type="secondary">
+                      末四位 {entry.last4}{entry.lastError ? ` · ${entry.lastError}` : ''}
+                    </Text>
+                    <Space size={[12, 4]} wrap aria-label={`${entry.label} 今日用量`}>
+                      <Text type="secondary">本机今日</Text>
+                      {displayedUsage.map(({ model, pages }) => (
+                        <span key={model}>{model} <Text strong>{pages.toLocaleString('zh-CN')} 页</Text></span>
+                      ))}
+                    </Space>
+                  </Space>
+                )}
               />
             </List.Item>
           )
@@ -2618,7 +2678,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             <Input suffix={<Button type="text" size="small" loading={paddleOcrModelsLoading} onClick={() => void fetchPaddleOcrModelOptions()}>拉取</Button>} />
           </AutoComplete>
         </Form.Item>
-        <Form.Item label="单本 PDF 分片并发数" name="ocr_async_pdf_chunk_concurrency" extra="每本文献同时处理的 PDF 分片上限；默认 2。遇到飞桨“任务提交队列已满”时会自动临时串行退避，恢复后回到此设置。">
+        <Form.Item label="PDF OCR 并发数" name="ocr_async_pdf_chunk_concurrency" extra="同时处理的飞桨 PDF 任务上限，默认 2。飞桨队列繁忙时暂缓提交，已受理的任务继续查询进度。">
           <InputNumber min={1} max={8} style={{ width: '100%' }} />
         </Form.Item>
         <Form.Item label="超大 PDF 同时处理数" name="ocr_heavy_pdf_document_concurrency" extra="仅限制超过 200 MB 或 1000 页的扫描件；同时仍受“批大小”总上限约束。">

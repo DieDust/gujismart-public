@@ -254,6 +254,7 @@ export function failTranslationAttempt(attemptIdValue: string, errorCodeValue: s
       run(
         `UPDATE page_translation_units SET status = 'error', stale = CASE WHEN TRIM(COALESCE(translation_text, '')) <> '' THEN 1 ELSE stale END
          WHERE unit_id = ? AND target_language = 'zh-CN' AND source_hash = ? AND manual_override = 0
+           AND (status <> 'ready' OR stale <> 0)
            AND EXISTS (SELECT 1 FROM translation_unit_revisions WHERE id = ? AND status = 'active')`,
         [attempt.unit_id, snapshot.unit_source_hash, attempt.base_revision_id],
       )

@@ -112,6 +112,18 @@ async function runAssertions() {
   const cachedAnalysis = await preflight.analyzePdfTextLayer(mixedPdf, { analyzeAllPages: true })
   assert.strictEqual(cachedAnalysis.analyzedAt, mixedAnalysis.analyzedAt)
 
+  const resumedPdf = await writePdf('resume.pdf', [...Array(118).fill('text'), 'blank', 'text'])
+  const remaining = await preflight.analyzePdfTextLayer(resumedPdf, {
+    analyzeAllPages: true, pageNumbers: [120, 119, 119, 0, 121], collectImageMetrics: false,
+  })
+  assert.strictEqual(remaining.pageCount, 120)
+  assert.deepStrictEqual(remaining.sampledPageNums, [119, 120])
+  assert.deepStrictEqual(remaining.pages.map((page) => [page.pageNum, page.mode]), [[119, 'ocr'], [120, 'native_text']])
+  assert.ok(remaining.pages.every((page) => page.imageObjectCount === null))
+  const stop = new AbortController()
+  stop.abort()
+  await assert.rejects(preflight.analyzePdfTextLayer(resumedPdf, { signal: stop.signal }), { name: 'AbortError' })
+
   console.log('PDF text-layer preflight regression passed')
 }
 

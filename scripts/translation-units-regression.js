@@ -1,5 +1,7 @@
+const assert = require('node:assert/strict')
 const fs = require('fs')
 const path = require('path')
+const { buildSync } = require('esbuild')
 
 const root = path.resolve(__dirname, '..')
 
@@ -50,7 +52,7 @@ assertIncludes(database, 'UNIQUE(page_id, unit_id, target_language)', 'translati
 
 assertIncludes(service, 'chunkTranslationUnits', 'oversized pages should split only at consecutive OCR block boundaries')
 assertIncludes(service, 'formatTranslationUnitInput', 'page requests should use stable unit markers')
-assertIncludes(service, 'firstPass.invalidIds.length', 'only invalid units should enter the retry path')
+assertIncludes(service, 'new Set([...invalidIds, ...terminologyIds])', 'the retry batch should contain only failed units and glossary mismatches')
 assertIncludes(service, 'commitMachineTranslationAttempt', 'automatic saves should use revision CAS')
 assertIncludes(revisions, "active.id === attempt.base_revision_id", 'machine commit should compare the active revision')
 assertIncludes(revisions, 'unit.source_hash === snapshot.unit_source_hash', 'machine commit should compare the frozen source')
@@ -88,7 +90,7 @@ assertNotIncludes(facsimile, 'data-facsimile-translation-page="true"', 'facsimil
 
 assertIncludes(documents, 'async function runLegacyBookTranslationJob', 'legacy translator should no longer be the active book job')
 assertIncludes(documents, 'await translatePageUnits({', 'book translation should reuse the unified page service')
-assertIncludes(documents, "mode === 'fast' ? 4 : mode === 'quality' ? 1 : 2", 'book translation should use mode-specific concurrency')
+assertIncludes(documents, "mode === 'fast' ? 4 : mode === 'quality' ? 2 : 3", 'book translation should use bounded mode-specific concurrency')
 assertIncludes(documents, '!result.complete || result.failedCount > 0', 'book translation should report partial completion when page units fail')
 assertIncludes(documents, 'ensurePageTranslationUnits(pageId)', 'legacy translation cache saves should migrate into block translation units')
 
@@ -106,5 +108,34 @@ assertIncludes(searchView, 'hit.locator.translationSource', 'search results shou
 
 assertIncludes(packageJson.scripts['check:translation-pipeline'] || '', 'scripts/translation-units-regression.js', 'package.json should expose translation regression checks')
 assertIncludes(packageJson.scripts.check || '', 'npm run check:translation-pipeline', 'aggregate checks should include translation pipeline checks')
+
+const [bundle] = buildSync({
+  entryPoints: [path.join(root, 'src/shared/translation-units.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  write: false,
+}).outputFiles
+const bundledModule = { exports: {} }
+new Function('module', 'exports', 'require', bundle.text)(bundledModule, bundledModule.exports, require)
+const { buildTranslationUnitDrafts, splitTranslationParagraphs } = bundledModule.exports
+const paragraphs = 'First sentence. Second sentence.\r\nwrapped continuation.\r\n\r\nAnother paragraph.'
+assert.deepEqual(splitTranslationParagraphs(paragraphs), ['First sentence. Second sentence.\nwrapped continuation.', 'Another paragraph.'])
+const unicode = `${'a'.repeat(3199)}𠮷${'b'.repeat(10)}`
+const chunks = splitTranslationParagraphs(unicode)
+assert.equal(chunks.join(''), unicode)
+assert.equal(chunks[0].length, 3199)
+
+const source = 'Corrected opening. Complete paragraph.\n\nUnchanged closing.'
+const page = { id: 'page', page_num: 1, ocr_result: null, ocr_text: 'Old OCR opening.', proofed_text: source }
+const oldUnits = [
+  { unit_id: 'opening', block_id: 'fallback_0', source_text: 'Old OCR opening.' },
+  { unit_id: 'closing', block_id: 'fallback_1', source_text: 'Unchanged closing.' },
+]
+const corrected = buildTranslationUnitDrafts(page, oldUnits)
+assert.deepEqual(corrected.map((unit) => unit.sourceText), ['Corrected opening. Complete paragraph.', 'Unchanged closing.'])
+assert.notEqual(corrected[0].id, 'opening')
+assert.equal(corrected[1].id, 'closing')
+assert.equal(corrected[0].sourceRect, null)
 
 console.log('Translation unit pipeline regression checks passed')

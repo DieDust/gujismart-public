@@ -34,7 +34,7 @@ import {
   TagOutlined,
 } from '@ant-design/icons'
 import type { AiChatSession, AiChatTurn, AiQuestionResponse, AiResearchDataset, AiResearchEvidencePack, AiResearchPlan, AiResearchRecord, AiResearchRetrievalStats, AiResearchTask, AiResearchTaskStep, AiStreamEvent, AiSynthesisResult, AiSynthesisTemplate, AiTaskType, LibraryAiScope, LibraryAiScopePreview, LibraryAiTab, OpenDocumentTarget, ResearchProject, SearchHit, SearchHitLocator } from '@shared/types'
-import type { AiEvidenceIntent, EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource, LibraryAiScopeDocumentPage } from '@shared/types'
+import type { AiEvidenceIntent, EvidenceQaCluster, EvidenceQaPlan, EvidenceQaSource, LibraryAiScopeDocumentPage, TranslationSearchScope } from '@shared/types'
 import AiMarkdown, { sourceToTarget } from './AiMarkdown'
 import LlmProfileSelector from './LlmProfileSelector'
 import { getErrorMessage } from '@shared/errors'
@@ -448,6 +448,7 @@ export default function AiPanel({
   const [history, setHistory] = useState<AiHistoryItem[]>([])
   const [question, setQuestion] = useState(initialQuestion)
   const [evidenceIntent, setEvidenceIntent] = useState<AiEvidenceIntent | 'auto'>('auto')
+  const [translationSearchScope, setTranslationSearchScope] = useState<TranslationSearchScope>('all')
   const submittingPrompt = useRef(false)
   const [summaryLength, setSummaryLength] = useState('200字左右')
   const [scope, setScope] = useState<LibraryAiScope>(normalizeScope(initialScope))
@@ -851,7 +852,10 @@ export default function AiPanel({
           phase: '检索证据中',
         }])
         setQuestion('')
-        await window.api.askDocumentAiStream(documentId, askedQuestion, { limit: 12, sessionId: activeSessionId, requestId, intent })
+        await window.api.askDocumentAiStream(documentId, askedQuestion, {
+          limit: 12, sessionId: activeSessionId, requestId, intent,
+          translationScope: intent === 'find' ? translationSearchScope : undefined,
+        })
         return
       }
 
@@ -904,7 +908,10 @@ export default function AiPanel({
         phase: '检索证据中',
       }])
       setQuestion('')
-      await window.api.runScopedLibraryAiStream(nextQuestion, scope, { limit: 12, sessionId: activeSessionId, requestId, intent })
+      await window.api.runScopedLibraryAiStream(nextQuestion, scope, {
+        limit: 12, sessionId: activeSessionId, requestId, intent,
+        translationScope: intent === 'find' ? translationSearchScope : undefined,
+      })
     } catch (error: unknown) {
       const errorMessage = getErrorMessage(error, '全库 AI 问答失败')
       console.error(error)
@@ -2123,6 +2130,21 @@ export default function AiPanel({
               { value: 'question', label: '文献问答' },
               { value: 'find', label: '查找资料' },
               { value: 'draft', label: '按来源起草' },
+            ]}
+          />
+        ) : null}
+        {activeTab !== 'research' && evidenceIntent === 'find' ? (
+          <Select
+            aria-label="检索原文或译文"
+            size="small"
+            style={{ width: 134, marginInlineStart: 8, marginBottom: 8 }}
+            value={translationSearchScope}
+            onChange={setTranslationSearchScope}
+            disabled={loading}
+            options={[
+              { value: 'all', label: '原文和译文' },
+              { value: 'source', label: '仅原文' },
+              { value: 'translation', label: '仅译文' },
             ]}
           />
         ) : null}

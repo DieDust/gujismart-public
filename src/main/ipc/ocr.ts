@@ -6,7 +6,9 @@ import { nanoid } from 'nanoid'
 import { autoExtractAndApply } from '../ai'
 import { clearPageSearchIndexForDocuments, getDataDir, queryAll, queryOne, run, saveDatabase, scheduleDatabaseSave, transaction, transactionAsync } from '../database'
 import { autoCleanupPdfAssetsIfEnabled, restorePdfAssetForDocument } from '../pdf-assets'
+import { getPdfInfo } from '../pdf-info'
 import { analyzePdfTextLayer } from '../pdf-preflight'
+import { createPaddlePdfProgress } from '../paddle-pdf-progress'
 import { allowFileAccessPath } from '../file-access'
 import { markLibraryStateCacheDirty } from '../library-state-cache'
 import { recomputeLiteraturePageMap, recomputeLiteraturePageMapAsync } from '../literature-page-map'
@@ -37,7 +39,6 @@ import {
 } from '../ocr'
 import { emitBackgroundTaskStatus } from '../background-tasks'
 import {
-  markSearchIndexStaleForDocuments,
   markSearchIndexStaleForPages,
   notifySearchContentChanged,
   pauseBackgroundSearchReindex,
@@ -51,7 +52,9 @@ import {
   completeLegacyBatchItem,
   createLegacyBatchTask,
   failLegacyBatchItem,
+  forgetLegacyBatchClaim,
   releaseAllLegacyBatchClaims,
+  releaseLegacyBatchItem,
   startLegacyBatchItem,
 } from '../task-batch-compat'
 import {
@@ -82,7 +85,7 @@ import {
   getOcrPageIr,
   getOcrRegionRerecognitionCandidates,
 } from '../../shared/ocr-ir'
-import type { BatchOcrOptions, Document, DocumentPage, ImportAutoOcrTaskCreateOptions, ImportAutoOcrTaskItemInput, ImportAutoOcrTaskStartResult, OcrEngine, OcrProgressEvent, OcrRecognizeMode, OcrRecognizeResult, OcrRegionRerecognitionOptions, OcrRegionRerecognitionResult, PdfTextLayerAnalysis, PdfTextLayerPageAnalysis, TocItemV2 } from '../../shared/types'
+import type { BatchOcrOptions, Document, DocumentPage, ImportAutoOcrTaskCreateOptions, ImportAutoOcrTaskItemInput, ImportAutoOcrTaskStartResult, OcrEngine, OcrProgressEvent, OcrRecognizeMode, OcrRecognizeResult, OcrRegionRerecognitionOptions, OcrRegionRerecognitionResult, PdfTextLayerAnalysis, PdfTextLayerPageAnalysis, TaskClaim, TocItemV2 } from '../../shared/types'
 import { DEFAULT_LIBRARY_PROJECT_ID } from '../../shared/types'
 import { ocrRunMetadataFromProgress } from '../../shared/ocr-run-metadata'
 import { statusEnvelopeFromOcrProgress } from '../../shared/status-envelope'
@@ -115,18 +118,16 @@ const OCR_TARGETED_PDF_RETRY_MAX_WORKERS = 2
 const OCR_AUTO_RETRY_TOTAL_BUDGET_MS = 6 * 60 * 1000
 const OCR_ORIGINAL_PDF_RETRY_BUDGET_MS = 3 * 60 * 1000
 const OCR_SINGLE_PAGE_RETRY_TIMEOUT_MS = 75 * 1000
-const OCR_FINALIZE_PAGE_CHUNK_SIZE = 250
-const OCR_FINALIZE_PAGE_LOOKUP_CHUNK_SIZE = 500
 const OCR_STATUS_EVENT_THROTTLE_MS = 250
 const OCR_SLOW_STEP_MS = 800
 const OCR_CANCELED_MESSAGE = 'OCR 已取消'
 /** One book hung too long — free the slot and continue the rest of the batch. */
-const OCR_DOCUMENT_TIMEOUT_MESSAGE = '单本 OCR 超时，已跳过并继续其他文献（可稍后单独重试）'
+const OCR_DOCUMENT_TIMEOUT_MESSAGE = '单本 OCR 超时，已保存的页面可在重试时继续使用'
 const DEFAULT_OCR_DOCUMENT_TIMEOUT_MINUTES = 45
 const MAX_OCR_DOCUMENT_TIMEOUT_MINUTES = 720
 const HEAVY_PDF_DOC_SIZE_BYTES = 200 * 1024 * 1024
 const HEAVY_PDF_DOC_PAGE_COUNT = 1000
-const RECOVERABLE_BATCH_OCR_PREFIX = 'recoverable_ocr'
+export const RECOVERABLE_BATCH_OCR_PREFIX = 'recoverable_ocr_'
 const OCR_QUEUE_WRITER_MAX_WAIT_MS = 5 * 60 * 1000
 // Per-book recovery bookkeeping is useful but must never occupy every OCR worker
 // for minutes while another background writer owns SQLite.
@@ -345,38 +346,6 @@ function scheduleOcrFinalizeTimer(): void {
     setImmediate(() => {
       void (async () => {
         try {
-          let completedCount = 0
-          const docIds = new Set<string>()
-          for (let index = 0; index < ids.length; index += OCR_FINALIZE_PAGE_CHUNK_SIZE) {
-            const chunk = ids.slice(index, index + OCR_FINALIZE_PAGE_CHUNK_SIZE)
-            completedCount += chunk.length
-            emitOcrFinalizeTaskStatus({
-              status: 'processing',
-              progress: Math.min(0.95, 0.2 + (completedCount / ids.length) * 0.75),
-              totalCount: ids.length,
-              completedCount,
-              message: '正在后台整理 OCR 文本，不影响阅读',
-            })
-            if (completedCount < ids.length) {
-              await yieldToEventLoop()
-            }
-          }
-          for (let index = 0; index < ids.length; index += OCR_FINALIZE_PAGE_LOOKUP_CHUNK_SIZE) {
-            const chunk = ids.slice(index, index + OCR_FINALIZE_PAGE_LOOKUP_CHUNK_SIZE)
-            const placeholders = chunk.map(() => '?').join(', ')
-            queryAll<{ doc_id: string }>(
-              `SELECT DISTINCT doc_id FROM pages WHERE id IN (${placeholders})`,
-              chunk,
-            ).forEach((row) => {
-              if (row.doc_id) docIds.add(row.doc_id)
-            })
-            await yieldToEventLoop()
-          }
-          if (docIds.size > 0) {
-            markSearchIndexStaleForDocuments([...docIds])
-          } else {
-            markSearchIndexStaleForPages(ids)
-          }
           notifySearchContentChanged()
           scheduleDatabaseSave()
           emitOcrFinalizeTaskStatus({
@@ -501,7 +470,7 @@ function getOcrQueueWaitMessage(options?: { includeTitles?: boolean }): string {
   releaseAbortedOcrRuntimeSlots()
   const windowState = globalOcrDocumentWindow.getSnapshot()
   const activeDocIds = [...activeOcrTasks.keys()]
-  const activeCount = Math.max(windowState.activeCount, activeDocIds.length)
+  const activeCount = activeDocIds.length
   const queuedCount = Math.max(windowState.queuedCount, queuedOcrDocIds.size)
   let activeTitles = ''
   if (options?.includeTitles && activeDocIds.length > 0) {
@@ -571,7 +540,9 @@ function markDocumentOcrTimedOut(event: OcrStatusEvent, docId: string, pageCount
   timedOutOcrDocIds.add(safeDocId)
   const timeoutMs = getDocumentOcrWallTimeoutMs(pageCount)
   const minutes = timeoutMs > 0 ? Math.round(timeoutMs / 60_000) : DEFAULT_OCR_DOCUMENT_TIMEOUT_MINUTES
-  const message = `${OCR_DOCUMENT_TIMEOUT_MESSAGE}（已等待约 ${minutes} 分钟）`
+  const saved = readSavedOcrPageProgress([safeDocId]).get(safeDocId)
+  const savedMessage = saved?.totalPages ? `，已保存 ${saved.completedPages}/${saved.totalPages} 页` : ''
+  const message = `${OCR_DOCUMENT_TIMEOUT_MESSAGE}（已等待约 ${minutes} 分钟${savedMessage}）`
   run(
     `UPDATE documents
      SET ocr_status = 'error',
@@ -590,8 +561,8 @@ function markDocumentOcrTimedOut(event: OcrStatusEvent, docId: string, pageCount
     docId: safeDocId,
     status: 'error',
     phase: 'error',
-    progress: 0,
-    totalPages: pageCount && pageCount > 0 ? pageCount : undefined,
+    ...saved,
+    progress: saved?.progress ?? 0,
     message,
     errorMessage: message,
   })
@@ -636,7 +607,7 @@ async function runDocumentOcrWithWallTimeout(
       }
       // Give abort a moment to unwind; then hard-free the slot so other books continue.
       forceReleaseTimer = setTimeout(() => {
-        forceReleaseActiveOcrTask(docId)
+        if (activeOcrTasks.get(docId)?.controller === controller) forceReleaseActiveOcrTask(docId)
       }, 1500)
       markDocumentOcrTimedOut(event, docId, pageCount)
       resolve({
@@ -682,32 +653,45 @@ function shouldPersistBatchOcrForRecovery(_options?: BatchOcrOptions): boolean {
   return true
 }
 
-function createRecoverableBatchOcrItems(docIds: string[], batchSize: number): Map<string, string> {
+function createRecoverableBatchOcrItems(docIds: string[], batchSize: number, options?: BatchOcrOptions): Map<string, string> {
   const uniqueDocIds = [...new Set((docIds || []).map((docId) => String(docId || '').trim()).filter(Boolean))]
   if (uniqueDocIds.length === 0) return new Map<string, string>()
   const persisted = createLegacyBatchTask(uniqueDocIds, batchSize, {
-    batchId: `${RECOVERABLE_BATCH_OCR_PREFIX}_${Date.now()}_${nanoid(6)}`,
+    batchId: `${RECOVERABLE_BATCH_OCR_PREFIX}${Date.now()}_${nanoid(6)}`,
+    ocrOptions: { engine: options?.engine, visionProfileId: options?.visionProfileId },
   })
   return new Map(persisted.items.map((item) => [item.docId, item.legacyItemId]))
 }
 
+async function claimRecoverableBatchOcrItem(itemId: string, docId: string, controller: AbortController): Promise<TaskClaim> {
+  let claim!: TaskClaim
+  await transactionAsync(() => {
+    throwIfOcrCanceled(controller.signal, docId)
+    claim = startLegacyBatchItem(itemId, `documents-batch-ocr:${docId}`, {
+      onLeaseLost: () => controller.abort(),
+    })
+  }, { maxWaitMs: OCR_QUEUE_STATUS_MAX_WAIT_MS, activity: false })
+  return claim
+}
+
 async function updateRecoverableBatchOcrItem(
-  itemIdsByDocId: Map<string, string>,
+  itemId: string | undefined,
+  claim: TaskClaim | undefined,
   docId: string,
-  status: 'processing' | 'completed' | 'failed',
+  status: 'completed' | 'failed' | 'pending',
   errorMessage?: string,
 ): Promise<void> {
-  const itemId = itemIdsByDocId.get(docId)
-  if (!itemId) return
+  if (!itemId || !claim) return
 
   try {
     await transactionAsync(() => {
-      if (status === 'processing') {
-        startLegacyBatchItem(itemId, `documents-batch-ocr:${docId}`)
+      const leaseToken = claim.leaseToken
+      if (status === 'pending') {
+        releaseLegacyBatchItem(itemId, { leaseToken })
       } else if (status === 'completed') {
-        completeLegacyBatchItem(itemId, { message: errorMessage })
+        completeLegacyBatchItem(itemId, { message: errorMessage, leaseToken })
       } else {
-        failLegacyBatchItem(itemId, { errorMessage: errorMessage || 'OCR 处理失败', recoverable: true })
+        failLegacyBatchItem(itemId, { errorMessage: errorMessage || 'OCR 处理失败', recoverable: true, leaseToken })
       }
     }, {
       maxWaitMs: OCR_QUEUE_STATUS_MAX_WAIT_MS,
@@ -720,8 +704,34 @@ async function updateRecoverableBatchOcrItem(
   } catch (error) {
     // Recovery rows are reconciled on restart. Do not let a best-effort status
     // write kill this worker and strand every document behind it in “等待”.
+    forgetLegacyBatchClaim(itemId, claim.leaseToken)
     console.warn(`[OCR] Deferred recoverable queue status update: ${docId} -> ${status}`, error)
   }
+}
+
+export async function runRestoredDocumentBatchOcr(
+  event: OcrStatusEvent,
+  docId: string,
+  totalDocs: number,
+  getCompleted: () => number,
+  controller: AbortController,
+  options?: Pick<BatchOcrOptions, 'engine' | 'visionProfileId'>,
+): Promise<{ success: boolean; errorMessage?: string; timedOut?: boolean }> {
+  if (isDocumentOcrCanceled(docId, controller.signal)) return { success: false, errorMessage: OCR_CANCELED_MESSAGE }
+  const activeTask = createActiveOcrTask(controller)
+  activeOcrTasks.set(docId, activeTask)
+  try {
+    const saved = readSavedOcrPageProgress([docId]).get(docId)
+    emitOcrStatus(event, { docId, status: 'processing', phase: 'ocr', progress: 0, ...saved, message: '正在继续 OCR' })
+    return await runDocumentOcrWithWallTimeout(event, docId, totalDocs, getCompleted, options?.engine, false, controller, saved?.totalPages, options?.visionProfileId)
+  } finally {
+    if (activeOcrTasks.get(docId) === activeTask) activeOcrTasks.delete(docId)
+    activeTask.finish()
+  }
+}
+
+export function isDocumentOcrScheduled(docId: string): boolean {
+  return activeOcrTasks.has(docId) || queuedOcrDocIds.has(docId)
 }
 
 export async function shutdownOcrRuntime(timeoutMs = 3000): Promise<void> {
@@ -1054,24 +1064,6 @@ function getNumericSetting(key: string, fallback: number, min: number, max: numb
   const parsed = Number(row?.value || fallback)
   if (!Number.isFinite(parsed)) return fallback
   return Math.max(min, Math.min(max, Math.round(parsed)))
-}
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0 B'
-  if (value < 1024) return `${Math.round(value)} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
-  return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`
-}
-
-function formatDurationMs(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0 秒'
-  const totalSeconds = Math.max(1, Math.round(value / 1000))
-  const minutes = Math.floor(totalSeconds / 60)
-  const seconds = totalSeconds % 60
-  if (minutes <= 0) return `${seconds} 秒`
-  if (seconds <= 0) return `${minutes} 分钟`
-  return `${minutes} 分 ${seconds} 秒`
 }
 
 function formatOcrError(error: unknown): string {
@@ -2029,16 +2021,19 @@ function canFallbackToImageOcr(pages: OcrPageRow[]): boolean {
   return pages.length > 0 && pages.every(hasReadablePageImage)
 }
 
-function resolveUsablePdfPath(doc: Pick<OcrDocumentRow, 'id' | 'file_path' | 'metadata'>, pageCount = 0): string | null {
+function looksLikePdfDocument(doc: Pick<OcrDocumentRow, 'file_path' | 'metadata'>): boolean {
   const filePath = typeof doc.file_path === 'string' ? doc.file_path.trim() : ''
-  if (shouldUseAsyncPdfOcr(filePath, pageCount)) return filePath
-
   const metadata = parseMetadata(doc.metadata)
-  const looksLikePdf = filePath.toLowerCase().endsWith('.pdf')
+  return filePath.toLowerCase().endsWith('.pdf')
     || String(metadata.pdf_sha256 || '').trim().length > 0
     || String(metadata.file_ext || '').toLowerCase() === '.pdf'
     || String(metadata.file_kind || '').toLowerCase() === 'pdf'
-  if (!looksLikePdf) return null
+}
+
+function resolveUsablePdfPath(doc: Pick<OcrDocumentRow, 'id' | 'file_path' | 'metadata'>, pageCount = 0): string | null {
+  const filePath = typeof doc.file_path === 'string' ? doc.file_path.trim() : ''
+  if (shouldUseAsyncPdfOcr(filePath, pageCount)) return filePath
+  if (!looksLikePdfDocument(doc)) return null
 
   const restored = restorePdfAssetForDocument(doc.id)
   if (restored.restored && restored.path && shouldUseAsyncPdfOcr(restored.path, pageCount)) {
@@ -4876,7 +4871,10 @@ type OcrDocumentStructureProgress = {
 async function reprocessDocumentOcrStructure(
   docId: string,
   onProgress?: (progress: OcrDocumentStructureProgress) => void,
+  options?: { pageIdsToUpdate?: ReadonlySet<string>; signal?: AbortSignal },
 ): Promise<string[]> {
+  const { pageIdsToUpdate, signal } = options || {}
+  if (pageIdsToUpdate?.size === 0) return []
   const rawRows = queryAll<DocumentPage>(
     `SELECT *
      FROM pages
@@ -4886,10 +4884,11 @@ async function reprocessDocumentOcrStructure(
   )
   const pagesWithResults: Array<{ page: DocumentPage; result: OcrResultRecord }> = []
   for (let index = 0; index < rawRows.length; index += OCR_DOCUMENT_REPROCESS_CHUNK_SIZE) {
+    throwIfOcrCanceled(signal)
     const rows = hydratePagePayloadRows(rawRows.slice(index, index + OCR_DOCUMENT_REPROCESS_CHUNK_SIZE))
     rows.forEach((page) => {
       const result = parseJsonRecord(page.ocr_result)
-      if (result) pagesWithResults.push({ page, result })
+      if (result && result.externalized !== true) pagesWithResults.push({ page, result })
     })
     onProgress?.({
       phase: 'load',
@@ -4903,6 +4902,7 @@ async function reprocessDocumentOcrStructure(
   const generatedAt = new Date().toISOString()
   const structureResults: OcrResultRecord[] = []
   for (let index = 0; index < pagesWithResults.length; index += OCR_DOCUMENT_REPROCESS_CHUNK_SIZE) {
+    throwIfOcrCanceled(signal)
     const end = Math.min(pagesWithResults.length, index + OCR_DOCUMENT_REPROCESS_CHUNK_SIZE)
     for (let pageIndex = index; pageIndex < end; pageIndex += 1) {
       const { page, result } = pagesWithResults[pageIndex]
@@ -4922,16 +4922,26 @@ async function reprocessDocumentOcrStructure(
     {
       chunkSize: OCR_DOCUMENT_STRUCTURE_BUILD_CHUNK_SIZE,
       yieldControl: yieldToEventLoop,
-      onProgress: ({ completed, total }) => onProgress?.({ phase: 'build', completed, total }),
+      onProgress: ({ completed, total }) => {
+        throwIfOcrCanceled(signal)
+        onProgress?.({ phase: 'build', completed, total })
+      },
     },
   )
   const changedPageIds: string[] = []
+  // Keep the whole document as layout context for repaired pages, and leave
+  // previously saved layouts and their text in place during a sparse retry.
+  const indexesToWrite: number[] = []
+  pagesWithResults.forEach(({ page }, index) => {
+    if (!pageIdsToUpdate || pageIdsToUpdate.has(page.id)) indexesToWrite.push(index)
+  })
 
-  for (let offset = 0; offset < pagesWithResults.length; offset += OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE) {
-    const batch = pagesWithResults.slice(offset, offset + OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE)
+  for (let offset = 0; offset < indexesToWrite.length; offset += OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE) {
+    throwIfOcrCanceled(signal)
+    const batch = indexesToWrite.slice(offset, offset + OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE)
     transaction(() => {
-      batch.forEach(({ page, result }, batchIndex) => {
-        const index = offset + batchIndex
+      batch.forEach((index) => {
+        const { page, result } = pagesWithResults[index]
         const irPage = documentIr.pages[index]
         if (!irPage) return
         const sourceResult = structureResults[index] || result
@@ -4989,8 +4999,8 @@ async function reprocessDocumentOcrStructure(
     })
     onProgress?.({
       phase: 'write',
-      completed: Math.min(pagesWithResults.length, offset + OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE),
-      total: pagesWithResults.length,
+      completed: Math.min(indexesToWrite.length, offset + OCR_DOCUMENT_STRUCTURE_SAVE_CHUNK_SIZE),
+      total: indexesToWrite.length,
     })
     await yieldToEventLoop()
   }
@@ -5488,6 +5498,22 @@ function summarizeDocumentOcrPages(docId: string): { total: number; completed: n
   }
 }
 
+function readSavedOcrPageProgress(docIds: string[]) {
+  const contentOk = completedPageContentPredicate('p')
+  const rows = queryAll<{ id: string; total: number; completed: number }>(
+    `SELECT d.id, MAX(COALESCE(d.page_count, 0), COUNT(p.id)) AS total,
+            SUM(CASE WHEN p.ocr_status = 'completed' AND ${contentOk} THEN 1 ELSE 0 END) AS completed
+     FROM documents d LEFT JOIN pages p ON p.doc_id = d.id
+     WHERE d.id IN (${docIds.map(() => '?').join(', ')}) GROUP BY d.id`,
+    docIds,
+  )
+  return new Map(rows.map((row) => [row.id, {
+    completedPages: row.completed,
+    totalPages: row.total || undefined,
+    progress: row.total ? row.completed / row.total : 0,
+  }]))
+}
+
 function isDocumentOcrCompleteFromPages(docId: string): boolean {
   const stats = summarizeDocumentOcrPages(docId)
   return isOcrPageSummaryComplete(stats)
@@ -5505,6 +5531,17 @@ function getDocumentTotalPages(docId: string, pageSummary?: { total: number }): 
 }
 
 function emitOcrAlreadyRunningStatus(event: OcrStatusEvent, docId: string): void {
+  if (queuedOcrDocIds.has(docId) && !activeOcrTasks.has(docId)) {
+    emitOcrStatus(event, {
+      docId,
+      status: 'queued',
+      phase: 'queued',
+      progress: 0,
+      ...readSavedOcrPageProgress([docId]).get(docId),
+      message: getOcrQueueWaitMessage({ includeTitles: true }),
+    })
+    return
+  }
   const stats = summarizeDocumentOcrPages(docId)
   const totalPages = getDocumentTotalPages(docId, stats)
   const completed = isOcrPageSummaryComplete(stats)
@@ -6046,6 +6083,9 @@ function savePageOcrResults(pageResults: OcrPageResult[], engine: OcrEngine = 'p
   }
 
   if (changedPageIds.length > 0) {
+    // The page transaction already recorded the index changes. Start draining
+    // them even when the remaining PDF pages are still in the OCR service.
+    if (pendingWrites.length > 0) notifySearchContentChanged()
     if (options.markTocDirty !== false) {
       tocDirtyDocIds.forEach(markDocumentTocDirty)
     }
@@ -6148,6 +6188,23 @@ async function processDocumentOcr(
     return Math.min(0.95, getCombinedPageCount(completedPages) / Math.max(total, 1))
   }
   let pdfPath = resolveUsablePdfPath(doc, Math.max(pages.length, Number(doc.page_count || 0) || 0))
+  let preparationError: string | undefined
+  if (pages.length === 0 && looksLikePdfDocument(doc)) {
+    if (!pdfPath) {
+      preparationError = '文献库中的原 PDF 缺失。请在文献菜单点“补回原文”，或重新导入同一个 PDF。'
+    } else if (getExpectedPdfPageCount(doc) === 0) {
+      const info = await getPdfInfo(pdfPath).catch(() => null)
+      if (info && Number.isSafeInteger(info.pageCount) && info.pageCount > 0) {
+        doc.page_count = info.pageCount
+        run('UPDATE documents SET page_count = ?, updated_at = ? WHERE id = ?', [
+          info.pageCount, new Date().toISOString(), docId,
+        ])
+        scheduleDatabaseSave()
+      } else {
+        preparationError = '无法读取原 PDF 的页数。请先用 PDF 阅读器检查这份文件，再重试。'
+      }
+    }
+  }
   let canUsePdfAsync = shouldUsePdfOcrForWork(pdfPath, pages, pagesForOcr, Number(doc.page_count || 0) || 0)
   const ocrOptions = resolveDocOcrOptions(doc.doc_type)
   const engine = resolveOcrEngine(doc, requestedEngine)
@@ -6164,8 +6221,16 @@ async function processDocumentOcr(
     }
   }
 
-  if (pages.length === 0 && !canUsePdfAsync && engine !== 'vision_model' && engine !== 'local_paddle') {
-    const errorMessage = '文献没有可处理的页面。若这是 PDF，请先重新导入或点击“重试处理”让软件重新读取页数。'
+  // Preparation can wait for a PDF parser. Preserve an intervening cancellation.
+  if (isDocumentOcrCanceled(docId, signal)) {
+    updateDocumentCanceledStatus(docId)
+    const completed = emitOcrCanceledOrCompletedStatus(event, docId, getDocProgress(getCompleted(), totalDocs))
+    if (completed) return { success: true }
+    return { success: false, errorMessage: OCR_CANCELED_MESSAGE }
+  }
+
+  if (preparationError || (pages.length === 0 && !canUsePdfAsync && engine !== 'vision_model' && engine !== 'local_paddle')) {
+    const errorMessage = preparationError || '文献没有可处理的页面。请检查原文件后重新导入。'
     updateDocumentStatus(docId, 'error', 'error', errorMessage)
     return { success: false, errorMessage }
   }
@@ -6174,14 +6239,6 @@ async function processDocumentOcr(
     updateDocumentStatus(docId, 'completed', 'processed', null)
     syncDocumentProofStatus(docId)
     return { success: true }
-  }
-
-  // Cancel may have arrived while we prepared pages; never re-mark processing after stop.
-  if (isDocumentOcrCanceled(docId, signal)) {
-    updateDocumentCanceledStatus(docId)
-    const completed = emitOcrCanceledOrCompletedStatus(event, docId, getDocProgress(getCompleted(), totalDocs))
-    if (completed) return { success: true }
-    return { success: false, errorMessage: OCR_CANCELED_MESSAGE }
   }
 
   run(
@@ -6326,10 +6383,29 @@ async function processDocumentOcr(
     let streamedAsyncPageSummary: { total: number; completed: number; failed: number; pending: number } | null = null
     let usedNativePdfTextOnly = false
 
-    if (engine === 'paddle' && pdfPath && !forceFullRerun && pagesForOcr.length > 0) {
+    if (engine === 'paddle' && pdfPath && !forceFullRerun && (pagesForOcr.length > 0 || pages.length === 0)) {
       try {
-        const preflight = await analyzePdfTextLayer(pdfPath, { maxSamplePages: 10, analyzeAllPages: true })
-        persistPdfTextLayerSummary(doc, preflight)
+        const resumePageNumbers = completedBefore > 0 && hasSequentialPageRecords(pages, getExpectedPdfPageCount(doc, pages))
+          ? pagesForOcr.map((page) => Number(page.page_num))
+          : undefined
+        emitOcrStatus(event, {
+          docId,
+          status: 'processing',
+          phase: 'ocr',
+          progress: getDocProgress(getCompleted(), totalDocs, getCombinedDocFraction(0, getDocTotalPages())),
+          completedPages: completedBefore,
+          totalPages: getDocTotalPages(),
+          message: resumePageNumbers ? `正在检查剩余 ${resumePageNumbers.length} 页的 PDF 文本层` : '正在检查 PDF 文本层',
+        })
+        const preflight = await analyzePdfTextLayer(pdfPath, {
+          maxSamplePages: resumePageNumbers ? Math.min(24, resumePageNumbers.length) : 10,
+          analyzeAllPages: true,
+          pageNumbers: resumePageNumbers,
+          collectImageMetrics: false,
+          signal,
+        })
+        throwIfOcrCanceled(signal)
+        if (!resumePageNumbers) persistPdfTextLayerSummary(doc, preflight)
         if (preflight.mode !== 'ocr') {
           pages = await ensurePageRecordsIfNeeded(docId, pages, preflight.pageCount)
           pagesForOcr = getPagesNeedingOcr(pages, resumeThisAttempt)
@@ -6346,7 +6422,7 @@ async function processDocumentOcr(
             })
             .filter((item): item is OcrPageResult => item !== null)
           const scanPages = pagesForOcr.filter((page) => !nativeAnalysisByPage.has(Number(page.page_num || 0)))
-          const canSelectPagesSafely = scanPages.length === 0 || !findMissingReadablePageImage(scanPages)
+          const canSelectPagesSafely = scanPages.length === 0 || canUsePdfAsync || !findMissingReadablePageImage(scanPages)
 
           if (nativeResults.length > 0 && canSelectPagesSafely) {
             emitOcrStatus(event, {
@@ -6354,7 +6430,7 @@ async function processDocumentOcr(
               status: 'processing',
               phase: 'ocr',
               progress: getDocProgress(getCompleted(), totalDocs, getCombinedDocFraction(nativeResults.length, pagesForOcr.length)),
-              completedPages: completedBefore + nativeResults.length,
+              completedPages: completedBefore,
               totalPages: getDocTotalPages() || preflight.pageCount,
               message: scanPages.length === 0
                 ? `已验证 PDF 原生文本层，直接读取 ${nativeResults.length} 页`
@@ -6370,11 +6446,13 @@ async function processDocumentOcr(
               pages = queryAll<OcrPageRow>('SELECT * FROM pages WHERE doc_id = ? ORDER BY page_num', [docId])
               pagesForOcr = getPagesNeedingOcr(pages, resumeThisAttempt)
               completedBefore = getCompletedOcrPageCount(pages)
-              canUsePdfAsync = false
+              canUsePdfAsync = shouldUsePdfOcrForWork(pdfPath, pages, pagesForOcr, preflight.pageCount)
             }
           }
         }
       } catch (error) {
+        throwIfOcrCanceled(signal)
+        if (isOcrAbortError(error)) throw error
         console.warn('[OCR] PDF text-layer preflight failed; continuing with OCR', error)
       }
     }
@@ -6557,7 +6635,6 @@ async function processDocumentOcr(
       // can start uploading immediately; only suspicious/failed pages render a
       // local image later through ensurePageImageForOcrFallback().
       let savedAsyncPageCount = completedBefore
-      let lastAsyncDisplayedPageCount = completedBefore
       const asyncPdfOcrOptions = asyncPdfRouteRisk?.ocrOptions || ocrOptions
       const savedAsyncPageIds = new Set(
         resumeThisAttempt
@@ -6566,7 +6643,6 @@ async function processDocumentOcr(
       )
       const savedAsyncFailedPageIds = new Set<string>()
       let savedAsyncChunksToDatabase = false
-      const sourcePdfBytes = statSync(pdfPath).size
       const targetPageNums = pages.length > 0
         ? pagesForOcr
           .map((page) => Number(page.page_num))
@@ -6574,114 +6650,36 @@ async function processDocumentOcr(
         : undefined
       const targetPageNumSet = new Set(targetPageNums || [])
       const fallbackPageCount = Math.max(getDocTotalPages(), pages.length, Number(doc.page_count || 0) || 0)
-      const willPreferWholePdfUpload = fallbackPageCount > 0
-      emitOcrStatus(event, {
-        docId,
-        status: 'processing',
-        phase: 'ocr',
-        progress: getDocProgress(getCompleted(), totalDocs, getCombinedDocFraction(0, pagesForOcr.length)),
-        completedPages: completedBefore,
-        totalPages: fallbackPageCount || getDocTotalPages(),
-        message: willPreferWholePdfUpload
-          ? `准备上传 PDF：${formatBytes(sourcePdfBytes)} / ${fallbackPageCount} 页`
-          : `准备上传 PDF：${formatBytes(sourcePdfBytes)}`,
-      })
+      const pdfProgress = createPaddlePdfProgress(targetPageNums?.length || fallbackPageCount)
+      const emitPdfProgress = () => {
+        if (signal?.aborted) return
+        const totalPages = getDocTotalPages() || fallbackPageCount
+        const display = pdfProgress.describe()
+        emitOcrStatus(event, {
+          docId,
+          status: 'processing',
+          ...display,
+          progress: getDocProgress(getCompleted(), totalDocs, Math.min(0.97, savedAsyncPageCount / Math.max(1, totalPages))),
+          completedPages: savedAsyncPageCount,
+          totalPages,
+        })
+      }
+      emitPdfProgress()
       let asyncResults: unknown[] | null = null
+      const pdfProgressTimer = setInterval(emitPdfProgress, 5_000)
+      pdfProgressTimer.unref()
       try {
         asyncResults = await recognizePdfAsync(pdfPath, (payload) => {
           throwIfOcrCanceled(signal)
-          const newlyFinishedPages = payload.completedPages || payload.successPages || 0
-          const totalPages = payload.totalPages || getDocTotalPages() || pages.length || 1
-          const finishedPages = Math.min(totalPages, Math.max(
-            lastAsyncDisplayedPageCount,
-            savedAsyncPageCount,
-            completedBefore + newlyFinishedPages,
-          ))
-          lastAsyncDisplayedPageCount = finishedPages
-          const docFraction = totalPages > 0 ? Math.min(0.95, finishedPages / totalPages) : 0
-          const isPreparing = String(payload.status || payload.state || '').toLowerCase() === 'preparing'
-          const isUploading = String(payload.status || payload.state || '').toLowerCase() === 'uploading'
-          const isWaitingForServerQueue = String(payload.status || payload.state || '').toLowerCase() === 'queued'
-          const isWholePdfFallback = Boolean(payload.fallbackWholePdf)
-          const isFullFileUpload = Boolean(payload.fullFileUpload)
-          const awaitingResultFile = Boolean(payload.awaitingResultFile)
-          const isAwaitingAsyncResult = totalPages > 0 && finishedPages >= totalPages && !awaitingResultFile
-          const hasServerProgress = newlyFinishedPages > 0 || Number(payload.progress || 0) > 0
-          const fallbackRetryMessage = isPreparing && payload.fallbackReason
-            ? String(payload.fallbackReason || '正在重新提交 PDF')
-            : ''
-          const waitingText = payload.waitingMs ? `，已等待 ${formatDurationMs(payload.waitingMs)}` : ''
-          const pollText = payload.pollCount ? `，第 ${payload.pollCount} 次查询` : ''
-          const waitingResultFileMessage = awaitingResultFile
-            ? `OCR 服务已处理完成 ${finishedPages}/${totalPages} 页，正在等待结果文件生成${waitingText}${pollText}`
-            : ''
-          const statusQueryRetryMessage = payload.retryingStatusQuery
-            ? isFullFileUpload
-              ? `PDF 已提交，正在重新查询处理进度${waitingText}${pollText}：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-              : `PDF 分片已提交，正在重新查询处理进度${waitingText}${pollText}：第 ${payload.chunkIndex || 1}/${payload.totalChunks || 1} 片`
-            : ''
-          const asyncProgressMessage = isUploading && isFullFileUpload
-            ? `正在上传 PDF：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-            : isUploading
-            ? `正在上传 PDF 分片：第 ${payload.chunkIndex || 1}/${payload.totalChunks || 1} 片`
-            : !hasServerProgress && finishedPages === 0 && isFullFileUpload && !isPreparing && !isWaitingForServerQueue
-            ? `PDF 已提交，等待处理：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-            : !hasServerProgress && finishedPages === 0 && !isPreparing && !isWaitingForServerQueue
-            ? `PDF 分片已提交，等待处理：第 ${payload.chunkIndex || 1}/${payload.totalChunks || 1} 片`
-            : ''
-          const uploadModeMessage = isFullFileUpload
-            ? isUploading
-              ? `正在上传 PDF：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-              : isWaitingForServerQueue
-                ? `PDF 已提交，等待处理：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-                : isAwaitingAsyncResult
-                  ? `OCR 结果保存中：${finishedPages}/${totalPages} 页`
-                  : !hasServerProgress && finishedPages === 0 && !isPreparing
-                    ? `PDF 已提交，等待处理：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-                    : `OCR 处理中：${finishedPages}/${totalPages} 页`
-            : payload.chunkIndex && payload.totalChunks
-              ? isUploading
-                ? `正在上传 PDF 分片：第 ${payload.chunkIndex}/${payload.totalChunks} 片`
-                : isPreparing
-                  ? `正在准备 PDF 分片：第 ${payload.chunkIndex}/${payload.totalChunks} 片`
-                  : isWaitingForServerQueue
-                    ? `PDF 分片已提交，等待处理：第 ${payload.chunkIndex}/${payload.totalChunks} 片`
-                    : `OCR 处理中：${finishedPages}/${totalPages} 页`
-              : ''
-          emitOcrStatus(event, {
-            docId,
-            status: 'processing',
-            phase: payload.retryingStatusQuery || isAwaitingAsyncResult
-              ? 'saving'
-              : isWaitingForServerQueue
-                ? 'queued'
-                : 'ocr',
-            progress: getDocProgress(getCompleted(), totalDocs, isAwaitingAsyncResult ? 0.97 : docFraction),
-            completedPages: finishedPages,
-            totalPages,
-            message: fallbackRetryMessage || statusQueryRetryMessage || waitingResultFileMessage || uploadModeMessage || asyncProgressMessage || (isWaitingForServerQueue
-              ? `排队中：${finishedPages}/${totalPages} 页`
-              : isWholePdfFallback && isPreparing
-              ? `正在重新提交 PDF：${formatBytes(sourcePdfBytes)}`
-              : isWholePdfFallback
-              ? `OCR 处理中：${finishedPages}/${totalPages} 页`
-              : isFullFileUpload && isPreparing
-              ? `正在上传 PDF：${formatBytes(sourcePdfBytes)} / ${totalPages} 页`
-              : isAwaitingAsyncResult
-              ? `OCR 结果保存中：${finishedPages}/${totalPages} 页`
-              : isFullFileUpload
-              ? `OCR 处理中：${finishedPages}/${totalPages} 页`
-              : isPreparing && payload.chunkIndex && payload.totalChunks
-              ? `正在准备 PDF 分片：第 ${payload.chunkIndex}/${payload.totalChunks} 片`
-              : payload.chunkIndex && payload.totalChunks
-              ? `OCR 处理中：${finishedPages}/${totalPages} 页`
-              : `OCR 识别中：${finishedPages}/${totalPages} 页`),
-          })
+          pdfProgress.update(payload)
+          emitPdfProgress()
         }, {
           signal,
           ocrOptions: asyncPdfOcrOptions,
           requireFullFileUpload: Boolean(asyncPdfRouteRisk?.requireFullFileUpload),
           pageRangeChunkSize: asyncPdfRouteRisk?.pageRangeChunkSize,
+          preferSelectedPagePdf: !asyncPdfRouteRisk && completedBefore > 0
+            && Boolean(targetPageNums?.length && targetPageNums.length < fallbackPageCount),
           targetPageNums,
           fallbackPageCount,
           collectChunkResults: false,
@@ -6718,20 +6716,9 @@ async function processDocumentOcr(
               }
             })
             savedAsyncPageCount = Math.max(savedAsyncPageCount, savedAsyncPageIds.size)
-            const totalPages = chunk.totalPages || getDocTotalPages() || pages.length || 1
-            const completedPages = Math.min(totalPages, Math.max(lastAsyncDisplayedPageCount, savedAsyncPageCount))
-            lastAsyncDisplayedPageCount = completedPages
-            emitOcrStatus(event, {
-              docId,
-              status: 'processing',
-              phase: 'saving',
-              progress: getDocProgress(getCompleted(), totalDocs, Math.min(0.97, completedPages / Math.max(totalPages, 1))),
-              completedPages,
-              totalPages,
-              message: `已保存 OCR 结果：${completedPages}/${totalPages} 页（第 ${chunk.chunkIndex}/${chunk.totalChunks} 片完成）`,
-            })
+            emitPdfProgress()
           },
-        })
+        }).finally(() => clearInterval(pdfProgressTimer))
       } catch (error) {
         if (isOcrAbortError(error)) throw error
         pages = queryAll<OcrPageRow>('SELECT * FROM pages WHERE doc_id = ? ORDER BY page_num', [docId])
@@ -7025,7 +7012,7 @@ async function processDocumentOcr(
             totalPages: persistedTotalPagesForStatus,
             message: `${action} ${completed}/${Math.max(total, 1)} 页`,
           })
-        })
+        }, { pageIdsToUpdate: completedAtProcessStart > 0 ? deferredFinalizePageIds : undefined, signal })
 
         persistedPageSummary = summarizeDocumentOcrPages(docId)
         // Structure rebuilding must not turn transient rows into failed pages.
@@ -7375,30 +7362,22 @@ async function processImportAutoOcrClaim(
       canceled: true,
     })
     queuedOcrDocIds.delete(docId)
+    clearInterval(heartbeat)
     activeTask.finish()
     return false
   }
 
-  queuedOcrDocIds.delete(docId)
-  activeOcrTasks.set(docId, activeTask)
-  run(
-    'UPDATE documents SET ocr_status = ?, import_status = ?, metadata_status = ?, error_message = NULL, updated_at = ? WHERE id = ?',
-    ['processing', 'processing', 'pending', new Date().toISOString(), docId],
-  )
-  scheduleDatabaseSave()
-  emitOcrStatus(event, {
-    docId,
-    status: 'processing',
-    phase: 'ocr',
-    progress: getCompleted() / Math.max(totalCount, 1),
-    completedPages: 0,
-    totalPages: Number(doc.page_count || 0) || undefined,
-    message: '正在执行导入后的自动 OCR',
-  })
-
+  queuedOcrDocIds.add(docId)
   try {
-    if (canceledOcrDocIds.has(docId)) controller.abort()
-    timedOutOcrDocIds.delete(docId)
+    const saved = readSavedOcrPageProgress([docId]).get(docId)
+    emitOcrStatus(event, {
+      docId,
+      status: 'queued',
+      phase: 'queued',
+      progress: 0,
+      ...saved,
+      message: getOcrQueueWaitMessage({ includeTitles: true }),
+    })
     let result: { success: boolean; errorMessage?: string; timedOut?: boolean } = {
       success: false,
       errorMessage: OCR_CANCELED_MESSAGE,
@@ -7409,6 +7388,27 @@ async function processImportAutoOcrClaim(
       documentConcurrency,
       heavy,
       async () => {
+        if (ocrRuntimeShuttingDown || canceledOcrDocIds.has(docId) || controller.signal.aborted) return
+        const currentLease = queryOne('SELECT 1 FROM task_items WHERE id = ? AND status = ? AND lease_token = ?', [claim.itemId, 'running', claim.leaseToken])
+        if (!currentLease) {
+          controller.abort()
+          return
+        }
+        queuedOcrDocIds.delete(docId)
+        activeOcrTasks.set(docId, activeTask)
+        run(
+          'UPDATE documents SET ocr_status = ?, import_status = ?, metadata_status = ?, error_message = NULL, updated_at = ? WHERE id = ?',
+          ['processing', 'processing', 'pending', new Date().toISOString(), docId],
+        )
+        scheduleDatabaseSave()
+        emitOcrStatus(event, {
+          docId,
+          status: 'processing',
+          phase: 'ocr',
+          progress: 0,
+          ...saved,
+          message: '正在执行导入后的自动 OCR',
+        })
         result = await runDocumentOcrWithWallTimeout(
           event,
           docId,
@@ -7422,14 +7422,14 @@ async function processImportAutoOcrClaim(
       },
       activeTask.done,
     )
-    if (controller.signal.aborted || canceledOcrDocIds.has(docId)) return false
-    if (result.success) {
-      completeTaskItem({ itemId: claim.itemId, leaseToken: claim.leaseToken })
-      return true
-    }
     if (ocrRuntimeShuttingDown) {
       releaseTaskItemLease({ itemId: claim.itemId, leaseToken: claim.leaseToken })
       return false
+    }
+    if (canceledOcrDocIds.has(docId) || (controller.signal.aborted && !result.timedOut)) return false
+    if (result.success) {
+      completeTaskItem({ itemId: claim.itemId, leaseToken: claim.leaseToken })
+      return true
     }
     failTaskItem({
       itemId: claim.itemId,
@@ -7644,12 +7644,14 @@ export function registerOcrIpc(): void {
            )`,
         [now, ...chunk, config.libraryProjectId],
       )
+      const savedByDocId = readSavedOcrPageProgress(chunk)
       for (const docId of chunk) {
         emitOcrStatus(event, {
           docId,
           status: 'queued',
           phase: 'queued',
           progress: 0,
+          ...savedByDocId.get(docId),
           message: '导入完成，OCR 已入队',
         })
       }
@@ -7755,7 +7757,8 @@ export function registerOcrIpc(): void {
     }
     const documentConcurrency = getOcrDocumentConcurrency(options?.concurrency)
     const persistForRecovery = shouldPersistBatchOcrForRecovery(options)
-    const forceFullRerunByDocId = new Map<string, boolean>()
+    const retryFailedPagesOnly = options?.retryFailedPagesOnly === true
+    const forceFullRerun = !retryFailedPagesOnly && options?.forceFullRerun === true
     const heavyPdfDocIds = new Set<string>()
     const queuedDocIds: string[] = []
     const uniqueDocIds = [...new Set(docIds.map((item) => String(item || '').trim()).filter(Boolean))]
@@ -7776,9 +7779,6 @@ export function registerOcrIpc(): void {
         emitOcrAlreadyRunningStatus(event, docId)
         continue
       }
-      const retryFailedPagesOnly = options?.retryFailedPagesOnly === true
-      const forceFullRerun = !retryFailedPagesOnly && options?.forceFullRerun === true
-      forceFullRerunByDocId.set(docId, forceFullRerun)
       canceledOcrDocIds.delete(docId)
       timedOutOcrDocIds.delete(docId)
       // Prefer document-level status; only hit pages table when status claims completed.
@@ -7800,21 +7800,33 @@ export function registerOcrIpc(): void {
     const shouldPauseSearchReindexForBatch = queuedDocIds.length > 0
     if (shouldPauseSearchReindexForBatch) pauseBackgroundSearchReindex()
     let recoverableQueueItemIdsByDocId = new Map<string, string>()
+    const initialPageProgress = new Map<string, Pick<OcrProgressEvent, 'completedPages' | 'totalPages' | 'progress'>>()
+    const queuePageProgress = (docId: string) => {
+      const saved = initialPageProgress.get(docId)
+      return forceFullRerun ? { ...saved, progress: 0, completedPages: 0 } : saved
+    }
 
     try {
       // Confirm queue entry immediately. Persistence may briefly wait for an
       // import/delete writer, but the renderer must already have a cancellable
       // queued state instead of appearing to ignore the click.
       const initialQueueMessage = getOcrQueueWaitMessage({ includeTitles: true })
-      queuedDocIds.forEach((docId) => {
-        emitOcrStatus(event, {
-          docId,
-          status: 'queued',
-          phase: 'queued',
-          progress: 0,
-          message: initialQueueMessage,
-        })
-      })
+      for (let offset = 0; offset < queuedDocIds.length; offset += 50) {
+        const chunk = queuedDocIds.slice(offset, offset + 50)
+        readSavedOcrPageProgress(chunk).forEach((progress, docId) => initialPageProgress.set(docId, progress))
+        for (const docId of chunk) {
+          if (canceledOcrDocIds.has(docId)) continue
+          emitOcrStatus(event, {
+            docId,
+            status: 'queued',
+            phase: 'queued',
+            progress: 0,
+            ...queuePageProgress(docId),
+            message: initialQueueMessage,
+          })
+        }
+        await yieldToEventLoop()
+      }
 
       try {
         // Persist recovery records and visible document status while the same
@@ -7831,7 +7843,7 @@ export function registerOcrIpc(): void {
               persistedChunk = candidateChunk.filter((docId) => !canceledOcrDocIds.has(docId))
               if (persistedChunk.length === 0) return
               if (persistForRecovery) {
-                partial = createRecoverableBatchOcrItems(persistedChunk, documentConcurrency)
+                partial = createRecoverableBatchOcrItems(persistedChunk, documentConcurrency, options)
               }
               const placeholders = persistedChunk.map(() => '?').join(', ')
               run(
@@ -7857,6 +7869,7 @@ export function registerOcrIpc(): void {
                 status: 'queued',
                 phase: 'queued',
                 progress: 0,
+                ...queuePageProgress(docId),
                 message: persistedQueueMessage,
               })
             }
@@ -7873,6 +7886,7 @@ export function registerOcrIpc(): void {
             status: 'error',
             phase: 'error',
             progress: 0,
+            ...initialPageProgress.get(docId),
             message: 'OCR 入队失败',
             errorMessage: `OCR 入队失败：${reason}`,
           })
@@ -7912,64 +7926,68 @@ export function registerOcrIpc(): void {
             status: 'queued',
             phase: 'queued',
             progress: 0,
+            ...queuePageProgress(docId),
             message: getOcrQueueWaitMessage({ includeTitles: true }),
           })
           await runOcrDocumentInConfiguredWindows(docId, documentConcurrency, heavy, async () => {
             if (ocrRuntimeShuttingDown || canceledOcrDocIds.has(docId) || controller.signal.aborted) return
-            activeOcrTasks.set(docId, activeTask)
-            queuedOcrDocIds.delete(docId)
-            const doc = queryOne<{ page_count: number | null }>('SELECT page_count FROM documents WHERE id = ?', [docId])
-            emitOcrStatus(event, {
-              docId,
-              status: 'processing',
-              phase: 'ocr',
-              progress: completedCount / totalQueuedDocs,
-              completedPages: 0,
-              totalPages: Number(doc?.page_count || 0) || undefined,
-              message: heavy ? '超大 PDF 识别中…' : 'OCR 识别中',
-            })
-            await updateRecoverableBatchOcrItem(recoverableQueueItemIdsByDocId, docId, 'processing')
-            await yieldToEventLoop()
-            const pageCount = Number(doc?.page_count || 0) || 0
+            const itemId = recoverableQueueItemIdsByDocId.get(docId)
+            let claim: TaskClaim | undefined
             try {
+              if (itemId) claim = await claimRecoverableBatchOcrItem(itemId, docId, controller)
+              if (isDocumentOcrCanceled(docId, controller.signal)) {
+                await updateRecoverableBatchOcrItem(itemId, claim, docId, 'pending')
+                return
+              }
+              activeOcrTasks.set(docId, activeTask)
+              queuedOcrDocIds.delete(docId)
+              const saved = readSavedOcrPageProgress([docId]).get(docId)
+              const pageCount = saved?.totalPages || 0
+              emitOcrStatus(event, {
+                docId,
+                status: 'processing',
+                phase: 'ocr',
+                progress: forceFullRerun ? 0 : saved?.progress || 0,
+                completedPages: forceFullRerun ? 0 : saved?.completedPages || 0,
+                totalPages: pageCount || undefined,
+                message: heavy ? '超大 PDF 识别中…' : 'OCR 识别中',
+              })
+              await yieldToEventLoop()
               const result = await runDocumentOcrWithWallTimeout(
                 event,
                 docId,
                 totalQueuedDocs,
                 () => completedCount,
                 options?.engine,
-                forceFullRerunByDocId.get(docId) || false,
+                forceFullRerun,
                 controller,
                 pageCount,
                 options?.visionProfileId,
               )
               markDocumentSettled(docId, result.success)
-              if (result.success || result.errorMessage !== OCR_CANCELED_MESSAGE || !ocrRuntimeShuttingDown) {
-                await updateRecoverableBatchOcrItem(
-                  recoverableQueueItemIdsByDocId,
-                  docId,
-                  result.success ? 'completed' : 'failed',
-                  result.success ? undefined : result.errorMessage || OCR_CANCELED_MESSAGE,
-                )
-              }
-              if (!result.success && result.errorMessage && result.errorMessage !== OCR_CANCELED_MESSAGE) {
+              await updateRecoverableBatchOcrItem(
+                itemId, claim, docId,
+                result.success ? 'completed' : controller.signal.aborted && !result.timedOut ? 'pending' : 'failed',
+                result.errorMessage,
+              )
+              if (!result.success && !result.timedOut && result.errorMessage && result.errorMessage !== OCR_CANCELED_MESSAGE) {
                 emitOcrStatus(event, {
                   docId,
                   status: queryOne<{ ocr_status: string }>('SELECT ocr_status FROM documents WHERE id = ?', [docId])?.ocr_status || 'error',
                   progress: completedCount / totalQueuedDocs,
+                  ...readSavedOcrPageProgress([docId]).get(docId),
                   errorMessage: result.errorMessage,
                 })
               }
             } catch (error) {
               markDocumentSettled(docId, false)
+              if (isDocumentOcrCanceled(docId, controller.signal)) {
+                await updateRecoverableBatchOcrItem(itemId, claim, docId, 'pending')
+                return
+              }
               const errorMessage = formatOcrError(error)
               updateDocumentStatus(docId, 'error', 'error', errorMessage)
-              await updateRecoverableBatchOcrItem(
-                recoverableQueueItemIdsByDocId,
-                docId,
-                'failed',
-                errorMessage,
-              )
+              await updateRecoverableBatchOcrItem(itemId, claim, docId, 'failed', errorMessage)
               emitOcrStatus(event, {
                 docId,
                 status: 'error',
@@ -7996,12 +8014,6 @@ export function registerOcrIpc(): void {
         forceReleaseActiveOcrTask(docId)
         queuedOcrDocIds.delete(docId)
         updateDocumentStatus(docId, 'error', 'error', errorMessage)
-        await updateRecoverableBatchOcrItem(
-          recoverableQueueItemIdsByDocId,
-          docId,
-          'failed',
-          errorMessage,
-        )
         emitOcrStatus(event, {
           docId,
           status: 'error',

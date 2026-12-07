@@ -24,6 +24,7 @@ function readSource(filePath) {
 const root = path.join(__dirname, '..')
 const ocrIpcSource = readSource(path.join(root, 'src', 'main', 'ipc', 'ocr.ts'))
 const ocrCoreSource = readSource(path.join(root, 'src', 'main', 'ocr.ts'))
+const pdfProgressSource = readSource(path.join(root, 'src', 'main', 'paddle-pdf-progress.ts'))
 const ocrTextSource = readSource(path.join(root, 'src', 'renderer', 'src', 'utils', 'ocrText.ts'))
 const documentViewSource = readSource(path.join(root, 'src', 'renderer', 'src', 'views', 'DocumentView.tsx'))
 const libraryViewSource = readSource(path.join(root, 'src', 'renderer', 'src', 'views', 'LibraryView.tsx'))
@@ -505,7 +506,7 @@ assert(
 assert(
   ocrIpcSource.includes('OCR_ASYNC_RESULT_FILE_NOT_READY_PREFIX')
     && ocrIpcSource.includes('rawMessage.includes(OCR_ASYNC_RESULT_FILE_NOT_READY_PREFIX)')
-    && ocrIpcSource.includes('waitingResultFileMessage')
+    && pdfProgressSource.includes("if (payload.awaitingResultFile) return 'waiting_result'")
     && ocrCoreSource.includes('ASYNC_RESULT_FILE_NOT_READY_PREFIX')
     && ocrCoreSource.includes('ASYNC_RESULT_DOWNLOAD_IDLE_TIMEOUT_MS')
     && ocrCoreSource.includes('readAsyncResultChunkWithTimeout')
@@ -876,11 +877,11 @@ assert(
   drainReindexQueueBody.includes('let processedThisDrain = 0')
     && drainReindexQueueBody.includes('processedThisDrain < BACKGROUND_REINDEX_DRAIN_BATCH_SIZE')
     && drainReindexQueueBody.includes('processedThisDrain += 1')
-    && drainReindexQueueBody.includes('!isBackgroundReindexPaused()'),
-  'search background reindexing should process a bounded number of documents per drain cycle.',
+    && drainReindexQueueBody.includes('!searchIndexShuttingDown'),
+  'search background reindexing should process a bounded number of jobs per drain cycle.',
 )
 assert(
-  drainReindexQueueBody.includes('scheduleBackgroundReindex([], { delayMs: BACKGROUND_REINDEX_DRAIN_PAUSE_MS })')
+  drainReindexQueueBody.includes('wakePendingSearchIndex(job.incremental ? BACKGROUND_REINDEX_DIRTY_PAUSE_MS : BACKGROUND_REINDEX_DRAIN_PAUSE_MS)')
     && scheduleBackgroundReindexBody.includes('options: { activeResolved?: boolean; delayMs?: number; reason?: SearchIndexReindexReason }')
     && scheduleBackgroundReindexBody.includes('options.delayMs ?? BACKGROUND_REINDEX_DELAY_MS'),
   'search background reindexing should pause before continuing a non-empty queue after each drain batch.',
@@ -890,8 +891,8 @@ assert(
     && semanticSearchSource.includes('export function resumeBackgroundSearchReindex')
     && semanticSearchSource.includes('let backgroundReindexPauseDepth = 0')
     && scheduleBackgroundReindexBody.includes('if (isBackgroundReindexPaused()) return')
-    && drainReindexQueueBody.includes('if (isBackgroundReindexPaused())'),
-  'search background reindexing should support an explicit pause gate for heavy foreground work.',
+    && semanticSearchSource.includes('if (isBackgroundReindexPaused()) return null'),
+  'search indexing should defer queued full rebuilds while letting saved pages stay up to date.',
 )
 assert(
   batchOcrBody.includes('pauseBackgroundSearchReindex()')
@@ -942,6 +943,12 @@ assert(
     && reprocessDocumentOcrStructureBody.includes("phase: 'write'")
     && !reprocessDocumentOcrStructureBody.includes('buildOcrDocumentV1('),
   'Large-book OCR structure finalization should use the feature-equivalent cooperative builder and yield between save batches.',
+)
+assert(
+  processDocumentOcrBody.includes('pageIdsToUpdate: completedAtProcessStart > 0 ? deferredFinalizePageIds : undefined')
+    && reprocessDocumentOcrStructureBody.includes('if (!pageIdsToUpdate || pageIdsToUpdate.has(page.id))')
+    && reprocessDocumentOcrStructureBody.includes('result.externalized !== true'),
+  'Sparse OCR retries must preserve saved page payloads and skip unreadable external placeholders during structure rebuilding.',
 )
 assert(
   processDocumentOcrBody.includes('await recomputeLiteraturePageMapAsync(docId')

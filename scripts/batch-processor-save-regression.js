@@ -161,7 +161,7 @@ assert(
   batchSource.includes('activeControllersByJob')
     && batchSource.includes('this.activeControllersByJob.get(jobId)?.forEach((controller) => controller.abort())')
     && batchSource.includes("job.status = 'canceled'")
-    && processBatchBody.includes("if (job.status === 'canceled') return"),
+    && processBatchBody.includes("if (leaseLost || (job.status as BatchJob['status']) === 'canceled') return"),
   'Canceling one batch should abort only that job and must not project canceled items back to pending.',
 )
 assert(
@@ -172,10 +172,16 @@ assert(
     && processBatchBody.includes("'completed'")
     && processBatchBody.includes("'processed'")
     && processBatchBody.includes('if (!hasReviewPageFailure)')
-    && processBatchBody.includes("this.updateQueueItemStatus(job, docId, 'completed', reviewMessage || undefined)")
+    && processBatchBody.includes("this.updateQueueItemStatus(itemId, claim, 'completed', reviewMessage || undefined)")
     && !processBatchBody.includes("hasPageFailure ? 'error' : 'completed'")
     && !processBatchBody.includes("hasPageFailure ? 'OCR page processing failed' : reviewMessage"),
   'Legacy batch OCR should settle page-level failures, complete/入库 the document, and only show review warnings.',
+)
+assert(
+  processBatchBody.includes('await runRestoredDocumentBatchOcr(')
+    && batchSource.includes('if (isDocumentOcrScheduled(row.doc_id) || hasActiveLegacyBatchClaim(row.id)) return')
+    && processBatchBody.includes('controller.abort()'),
+  'Restored document batches should use the normal progress-producing OCR runner and skip live owners.',
 )
 assert(
   batchSource.includes("AND p.ocr_status = 'completed'\n               AND ${pageContentAvailableCondition('p')}")

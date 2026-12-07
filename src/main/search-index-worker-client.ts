@@ -11,6 +11,7 @@ export interface SearchIndexWorkerTask {
   docId: string
   totalCount: number
   completedCount: number
+  incremental?: boolean
 }
 
 export interface SearchIndexWorkerProgress {
@@ -28,7 +29,15 @@ type WorkerMessage =
   | { type: 'result'; result: SearchReindexDocumentResult }
   | { type: 'error'; error: string }
 
-const activeWorkers = new Set<Worker>()
+interface ActiveIndexTask {
+  progress: (value: SearchIndexWorkerProgress) => void
+  succeed: (result: SearchReindexDocumentResult) => void
+  fail: (error: Error) => void
+}
+
+let indexWorker: Worker | null = null
+let activeTask: ActiveIndexTask | null = null
+let shuttingDown = false
 
 function getWorkerScriptPath(): string | null {
   const workerPath = join(__dirname, 'search-index-worker.js')
@@ -39,6 +48,30 @@ export function isSearchIndexWorkerAvailable(): boolean {
   return !!getWorkerScriptPath()
 }
 
+function getIndexWorker(workerPath: string): Worker {
+  if (indexWorker) return indexWorker
+  const worker = new Worker(workerPath)
+  indexWorker = worker
+  worker.on('message', (message: WorkerMessage) => {
+    const task = activeTask
+    if (indexWorker !== worker || !task || !message || typeof message !== 'object') return
+    if (message.type === 'progress') task.progress(message.payload)
+    if (message.type === 'result') task.succeed(message.result)
+    if (message.type === 'error') task.fail(new Error(message.error || 'Search index worker failed'))
+  })
+  worker.on('error', (error) => {
+    if (indexWorker !== worker) return
+    indexWorker = null
+    activeTask?.fail(error)
+  })
+  worker.on('exit', (code) => {
+    if (indexWorker !== worker) return
+    indexWorker = null
+    activeTask?.fail(new Error(`Search index worker exited with code ${code}`))
+  })
+  return worker
+}
+
 export function runSearchIndexWorkerTask(
   task: SearchIndexWorkerTask,
   onProgress: (progress: SearchIndexWorkerProgress) => void,
@@ -47,6 +80,8 @@ export function runSearchIndexWorkerTask(
   if (!workerPath) {
     return Promise.reject(new Error('Search index worker script not found'))
   }
+  if (activeTask || shuttingDown) return Promise.reject(new Error('Search index worker is unavailable'))
+  const worker = getIndexWorker(workerPath)
 
   const databaseActivityId = beginDatabaseActivity({
     category: 'search-index',
@@ -56,59 +91,38 @@ export function runSearchIndexWorkerTask(
   })
 
   return new Promise<SearchReindexDocumentResult>((resolve, reject) => {
-    const worker = new Worker(workerPath)
-    let settled = false
-    activeWorkers.add(worker)
-
-    const cleanup = (): void => {
-      activeWorkers.delete(worker)
-      worker.removeAllListeners()
-    }
-
     const finish = (callback: () => void): void => {
-      if (settled) return
-      settled = true
-      cleanup()
+      activeTask = null
+      worker.unref()
       finishDatabaseActivity(databaseActivityId)
-      void worker.terminate().finally(callback)
+      callback()
     }
-
-    worker.on('message', (message: WorkerMessage) => {
-      if (!message || typeof message !== 'object') return
-      if (message.type === 'progress') {
+    activeTask = {
+      progress: (payload) => {
         updateDatabaseActivity(databaseActivityId, {
-          state: message.payload.status === 'queued' ? 'queued' : 'running',
-          detail: message.payload.message || `正在处理第 ${task.completedCount + 1}/${task.totalCount} 篇`,
+          state: payload.status === 'queued' ? 'queued' : 'running',
+          detail: payload.message || `正在处理第 ${task.completedCount + 1}/${task.totalCount} 篇`,
         })
-        onProgress(message.payload)
-        return
-      }
-      if (message.type === 'result') {
-        finish(() => resolve(message.result))
-        return
-      }
-      if (message.type === 'error') {
-        finish(() => reject(new Error(message.error || 'Search index worker failed')))
-      }
-    })
-
-    worker.on('error', (error) => {
-      finish(() => reject(error))
-    })
-
-    worker.on('exit', (code) => {
-      if (settled || code === 0) return
-      finish(() => reject(new Error(`Search index worker exited with code ${code}`)))
-    })
-
-    worker.postMessage({ type: 'indexDocument', task })
+        onProgress(payload)
+      },
+      succeed: (result) => finish(() => resolve(result)),
+      fail: (error) => finish(() => reject(error)),
+    }
+    try {
+      worker.ref()
+      worker.postMessage({ type: 'indexDocument', task })
+    } catch (error) {
+      activeTask.fail(new Error(getErrorMessage(error)))
+    }
   }).catch((error: unknown) => {
     throw new Error(getErrorMessage(error))
   })
 }
 
 export async function shutdownSearchIndexWorkers(): Promise<void> {
-  const workers = [...activeWorkers]
-  activeWorkers.clear()
-  await Promise.all(workers.map((worker) => worker.terminate().catch(() => undefined)))
+  shuttingDown = true
+  const worker = indexWorker
+  indexWorker = null
+  activeTask?.fail(new Error('Search index worker is shutting down'))
+  if (worker) await worker.terminate()
 }

@@ -20,7 +20,8 @@ writeFileSync(entryPath, `
   const startupRecovery = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'startup-recovery.ts'))})
   const documents = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'ipc', 'documents.ts'))})
   const pdfAssets = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'pdf-assets.ts'))})
-  module.exports = { database, search, startupRecovery, documents, pdfAssets }
+  const managedPaths = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'managed-path-boundary.ts'))})
+  module.exports = { database, search, startupRecovery, documents, pdfAssets, managedPaths }
 `)
 
 buildSync({
@@ -224,6 +225,9 @@ async function run() {
     const storageRoot = join(tempDataDir, 'storage')
     const knownStorageDir = join(storageRoot, 'doc_index_ready')
     const orphanStorageDir = join(storageRoot, 'orphan_doc')
+    const pendingImportId = 'startup_pending_pdf'
+    const pendingImportDir = join(storageRoot, pendingImportId)
+    const pendingImportPath = join(pendingImportDir, 'source.pdf')
     const dotStorageDir = join(storageRoot, '.orphan-dot')
     const pagePayloadStorageDir = join(storageRoot, 'page-payloads')
     const deletingStorageDir = join(storageRoot, 'doc_deleting')
@@ -248,6 +252,7 @@ async function run() {
     const compressionTempDir = join(tempDataDir, 'temp', 'pdf-compression')
     mkdirSync(knownStorageDir, { recursive: true })
     mkdirSync(orphanStorageDir, { recursive: true })
+    mkdirSync(pendingImportDir, { recursive: true })
     mkdirSync(dotStorageDir, { recursive: true })
     mkdirSync(pagePayloadStorageDir, { recursive: true })
     mkdirSync(deletingStorageDir, { recursive: true })
@@ -263,6 +268,7 @@ async function run() {
     mkdirSync(activeOcrTempDir, { recursive: true })
     mkdirSync(compressionTempDir, { recursive: true })
     writeFileSync(join(orphanStorageDir, 'leftover.txt'), 'orphan')
+    writeFileSync(pendingImportPath, '%PDF-1.4\n% copy still being imported\n')
     writeFileSync(join(dotStorageDir, 'keep.txt'), 'dot storage')
     writeFileSync(join(pagePayloadStorageDir, 'payload.json.gz'), 'external payload')
     writeFileSync(join(deletingStorageDir, 'source.txt'), 'deleting')
@@ -407,7 +413,18 @@ async function run() {
       'INSERT INTO batch_queue (id, batch_id, doc_id, status, batch_size, progress, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       ['batch_deleting_stale', 'startup_resume_batch', 'doc_deleting', 'pending', 5, 0, null, new Date().toISOString()],
     )
-    const summary = await startupRecovery.runStartupRecovery()
+    const releaseImportStorage = modules.managedPaths.reserveImportStorage(pendingImportId)
+    let summary
+    try {
+      summary = await startupRecovery.runStartupRecovery()
+      assert.strictEqual(existsSync(pendingImportPath), true, 'startup cleanup removed a PDF before import committed')
+      insertDocument(database, pendingImportId, {
+        filePath: pendingImportPath, importStatus: 'processed', ocrStatus: 'completed',
+      })
+      insertPage(database, 'startup_pending_pdf_page', pendingImportId, 1, 'completed')
+    } finally {
+      releaseImportStorage()
+    }
     assert.strictEqual(summary.resetSearchIndexJobs, 3)
     assert.strictEqual(summary.resetAiLayoutCacheRows, 1)
     assert.strictEqual(summary.resetTranslationCacheRows, 1)

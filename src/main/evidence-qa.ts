@@ -276,7 +276,7 @@ function searchEvidence(
   question: string,
   plan: EvidenceQaPlan,
   docIds: string[] | undefined,
-  options?: { limit?: number },
+  options?: Pick<AiQuestionOptions, 'limit' | 'translationScope'>,
 ): EvidenceSearchOutcome {
   const warnings: string[] = []
   const expandedQueries = buildQueries(question, plan)
@@ -291,6 +291,7 @@ function searchEvidence(
         contextMode: 'long',
         exhaustive: query.length <= 3,
         autoReindex: false,
+        translationScope: options?.translationScope,
       }).map((item) => ({
         ...item,
         matched_query: item.matched_query || query,

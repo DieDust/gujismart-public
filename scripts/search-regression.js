@@ -10,11 +10,13 @@ const bundlePath = join(tempRoot, 'search-regression-bundle.cjs')
 const entryPath = join(tempRoot, 'search-regression-entry.js')
 
 process.env.GUJISMART_DATA_DIR = tempDataDir
+process.env.GUJISMART_AUTO_REINDEX = '1'
 
 writeFileSync(entryPath, `
   const database = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'database.ts'))})
   const search = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'semantic-search.ts'))})
-  module.exports = { database, search }
+  const worker = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'search-index-worker-client.ts'))})
+  module.exports = { database, search, worker }
 `)
 
 buildSync({
@@ -31,12 +33,21 @@ buildSync({
   logLevel: 'silent',
 })
 
+buildSync({
+  entryPoints: [join(__dirname, '..', 'src', 'main', 'search-index-worker.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outfile: join(tempRoot, 'search-index-worker.js'),
+  external: ['better-sqlite3'],
+  logLevel: 'silent',
+})
+
 async function run() {
-  let database
+  let modules
   try {
-    const modules = require(bundlePath)
-    database = modules.database
-    const search = modules.search
+    modules = require(bundlePath)
+    const { database, search } = modules
 
     await database.initDatabase()
     const now = new Date().toISOString()
@@ -130,9 +141,8 @@ async function run() {
     assert.strictEqual(cGroup?.totalHits, 4)
     assert.strictEqual(search.getSearchIndexStatus('doc_c')[0]?.status, 'ready')
 
-    // Single-page edits on a ready document must update the search index in
-    // place (segments + FTS rows for just that page) instead of queueing a
-    // full document rebuild, and sibling pages must stay searchable.
+    // Saved edits are immediately searchable while the pending revision
+    // survives reopen and the worker updates only that page's postings.
     const incrementalDocId = 'incremental_page_doc'
     database.run(
       `INSERT INTO documents (
@@ -150,21 +160,66 @@ async function run() {
       ['incremental_page_2', incrementalDocId, 2, null, 'incremental-before-token appears once', null, 'completed', 'pending', now],
     )
     search.reindexDocument(incrementalDocId)
+    const untouchedSql = 'SELECT rowid, updated_at FROM search_index_segments WHERE page_id = ?'
+    const unchangedIndex = database.queryOne(untouchedSql, ['incremental_page_1'])
+    database.run('UPDATE pages SET proofed_text = ? WHERE id = ?', ['incremental-intermediate-token', 'incremental_page_2'])
     database.run('UPDATE pages SET proofed_text = ? WHERE id = ?', ['incremental-after-token appears once', 'incremental_page_2'])
-    search.updateSearchIndexForPageEdit('incremental_page_2')
-    await new Promise((resolve) => setImmediate(resolve))
-    await new Promise((resolve) => setImmediate(resolve))
     assert.strictEqual(
       search.getSearchIndexStatus(incrementalDocId)[0]?.status,
-      'ready',
-      'A single-page edit on a ready document must update the index in place instead of queueing a rebuild',
+      'queued',
+      'An edit must report pending index work while the saved text is already available',
     )
+    const pendingCountSql = 'SELECT COUNT(*) as count FROM search_index_dirty_pages WHERE doc_id = ?'
+    assert.strictEqual(database.queryOne(pendingCountSql, [incrementalDocId]).count, 1)
+    assert.throws(() => database.transaction(() => {
+      database.run('UPDATE pages SET proofed_text = ? WHERE id = ?', ['rolled-back-token', 'incremental_page_2'])
+      throw new Error('roll back edit')
+    }), /roll back edit/)
+    assert.strictEqual(search.getDocumentSearchHits(incrementalDocId, 'rolled-back-token').hits.length, 0)
     const incrementalAfter = search.querySearchV2('incremental-after-token', { docIds: [incrementalDocId], limit: 80 })
     assert.strictEqual(incrementalAfter.totalDocuments, 1, 'Incremental page update must make the new page text searchable')
     const incrementalBefore = search.querySearchV2('incremental-before-token', { docIds: [incrementalDocId], limit: 80 })
     assert.strictEqual(incrementalBefore.totalDocuments, 0, 'Incremental page update must drop the replaced page text')
     const incrementalStatic = search.querySearchV2('incremental-static-token', { docIds: [incrementalDocId], limit: 80 })
     assert.strictEqual(incrementalStatic.totalDocuments, 1, 'Incremental page update must not disturb sibling pages')
+    database.closeDatabase()
+    await database.initDatabase()
+    assert.strictEqual(database.queryOne(pendingCountSql, [incrementalDocId]).count, 1, 'Pending page revision survives reopening the library')
+    search.wakePendingSearchIndex()
+    const deadline = Date.now() + 6000
+    while (search.getSearchIndexStatus(incrementalDocId)[0]?.status === 'queued' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.strictEqual(search.getSearchIndexStatus(incrementalDocId)[0]?.status, 'ready')
+    assert.strictEqual(database.queryOne(pendingCountSql, [incrementalDocId]).count, 0)
+    assert.deepStrictEqual(database.queryOne(untouchedSql, ['incremental_page_1']), unchangedIndex, 'The worker must leave sibling index rows untouched')
+    assert.strictEqual(database.queryOne(
+      "SELECT COUNT(*) as count FROM search_segments_trigram WHERE search_segments_trigram MATCH '\"incremental-after-token\"'",
+    ).count, 1, 'Updated text is published to the trigram index')
+    assert.strictEqual(database.queryOne(
+      "SELECT COUNT(*) as count FROM search_segments_trigram WHERE search_segments_trigram MATCH '\"incremental-before-token\"'",
+    ).count, 0, 'Previous text is removed from the trigram index')
+
+    const processingDoc = 'partial_ocr_doc'
+    database.run("INSERT INTO documents (id, title, page_count, ocr_status, import_status) VALUES (?, ?, 2, 'processing', 'processing')",
+      [processingDoc, 'Partially recognized PDF'])
+    database.run("INSERT INTO pages (id, doc_id, page_num, ocr_text, ocr_status) VALUES (?, ?, 1, ?, 'completed')",
+      ['partial_saved_page', processingDoc, 'local-pdf-text-already-saved'])
+    database.run("INSERT INTO pages (id, doc_id, page_num, ocr_status) VALUES (?, ?, 2, 'processing')",
+      ['partial_unsaved_page', processingDoc])
+    search.pauseBackgroundSearchReindex()
+    try {
+      search.notifySearchContentChanged()
+      const partialDeadline = Date.now() + 6000
+      while (search.getSearchIndexStatus(processingDoc)[0]?.status === 'queued' && Date.now() < partialDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      assert.strictEqual(search.getSearchIndexStatus(processingDoc)[0]?.status, 'ready')
+      assert.strictEqual(database.queryOne("SELECT ocr_status FROM pages WHERE id = 'partial_unsaved_page'").ocr_status, 'processing')
+      assert.strictEqual(search.querySearchV2('local-pdf-text-already-saved', { docIds: [processingDoc] }).totalHits, 1)
+    } finally {
+      search.resumeBackgroundSearchReindex()
+    }
 
     const traditionalResponse = search.querySearchV2('图书馆登记', { limit: 80 })
     assert.strictEqual(traditionalResponse.totalDocuments, 2)
@@ -471,15 +526,14 @@ async function run() {
       )
       search.reindexDocument(docId)
     })
-    database.run('UPDATE pages SET ocr_text = ? WHERE id = ?', ['鍎跨 鍎跨 changed after index', 'short_page_0'])
+    database.run('UPDATE pages SET ocr_text = ? WHERE id = ?', ['\u5c11\u5e74\u6559\u80b2 changed after index', 'short_page_0'])
     search.markSearchIndexStaleForDocuments(['short_doc_a'])
     const shortPreview = search.querySearchV2('儿童', { docIds: shortDocIds, limit: 80 })
-    assert.strictEqual(shortPreview.totalDocuments, 2)
+    assert.strictEqual(shortPreview.totalDocuments, 1)
     assert.deepStrictEqual(
       shortPreview.groups.map((group) => [group.docId, group.totalHits]).sort(),
-      [['short_doc_a', 3], ['short_doc_b', 1]],
+      [['short_doc_b', 1]],
     )
-    assert.ok(shortPreview.warnings.some((item) => item.includes('已有索引')), 'Expected stale indexed result warning')
 
     const recallFolderId = 'recall_folder'
     const recallTagId = 'recall_tag'
@@ -636,10 +690,11 @@ async function run() {
     assert.strictEqual(tagPage.groups.length, 7)
     assert.ok(tagPage.groups.every((group) => paginationDocIds.slice(0, 7).includes(group.docId)))
 
-    database.closeDatabase()
   } finally {
     try {
-      database?.closeDatabase?.()
+      modules?.search.stopBackgroundSearchIndex()
+      await modules?.worker.shutdownSearchIndexWorkers()
+      modules?.database.closeDatabase()
     } catch {}
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {

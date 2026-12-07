@@ -71,10 +71,26 @@ async function run() {
     assert.strictEqual(initial.configuredCount, 3)
     assert.strictEqual(initial.enabledCount, 3)
     assert.deepStrictEqual(initial.entries.map((entry) => entry.label), ['账号一', '账号二', '账号三'])
+    assert.deepStrictEqual(initial.entries.map((entry) => entry.todayUsage), [[], [], []])
+    assert.match(initial.usageDay, /^\d{4}-\d{2}-\d{2}$/)
     assert.ok(initial.entries.every((entry) => !JSON.stringify(entry).includes('fixture-paddle-token')))
 
     const first = modules.pool.acquirePaddleOcrToken()
     assert.strictEqual(first.token, secrets[0], 'the primary token should remain sticky until it fails')
+    const currentModel = 'PaddleOCR-VL-1.8'
+    const previousModel = 'PaddleOCR-VL-1.6'
+    await Promise.all([
+      modules.pool.recordPaddleOcrResultUsage(first, currentModel, 12),
+      modules.pool.recordPaddleOcrResultUsage(first, currentModel, 3),
+      modules.pool.recordPaddleOcrResultUsage(first, previousModel, 6),
+      modules.pool.recordPaddleOcrResultUsage(first, currentModel, 0),
+    ])
+    database.run(`INSERT INTO paddle_ocr_daily_usage (usage_day, token_key, model, pages)
+      SELECT '2000-01-01', token_key, model, 99 FROM paddle_ocr_daily_usage`)
+    assert.deepStrictEqual(modules.pool.getPaddleOcrTokenPoolState().entries[0].todayUsage, [
+      { model: previousModel, pages: 6 },
+      { model: currentModel, pages: 15 },
+    ], 'multiple models must keep separate totals for today')
 
     // Provider queue backpressure is shared by the service, not a Token failure.
     const queueBusyError = Object.assign(new Error('Async OCR submit failed, status 400: 任务提交队列已满，请稍后重试'), { status: 400, code: 10010 })
@@ -92,6 +108,10 @@ async function run() {
     )
     const second = modules.pool.acquirePaddleOcrToken()
     assert.strictEqual(second.token, secrets[1], 'rate-limited tokens should advance to the next token')
+    await modules.pool.recordPaddleOcrResultUsage(second, currentModel, 8)
+    const usageAfterFailover = modules.pool.getPaddleOcrTokenPoolState()
+    assert.deepStrictEqual(usageAfterFailover.entries[1].todayUsage, [{ model: currentModel, pages: 8 }])
+    assert.deepStrictEqual(usageAfterFailover.entries[2].todayUsage, [])
 
     const quotaError = Object.assign(new Error(`超出单日解析最大页数 ${secrets[1]}`), { code: 429 })
     modules.pool.markPaddleOcrTokenFailure(second, quotaError)
@@ -160,12 +180,16 @@ async function run() {
     assert.strictEqual(promoted.configuredCount, 2)
     assert.strictEqual(promoted.entries[0].primary, true)
     assert.strictEqual(promoted.entries[0].label, '账号二')
+    assert.deepStrictEqual(promoted.entries[0].todayUsage, [{ model: currentModel, pages: 8 }])
     assert.strictEqual(modules.security.readProtectedSetting('paddleocr_api_key'), secrets[1], 'removing the primary token should promote the next configured token')
 
     const metadata = database.queryOne('SELECT value FROM settings WHERE key = ?', ['paddleocr_token_pool']).value
     for (const secret of secrets) assert.ok(!metadata.includes(secret), 'public token-pool metadata must not contain plaintext tokens')
     const publicSnapshot = JSON.stringify(modules.security.getPublicSettingsMap())
     for (const secret of secrets) assert.ok(!publicSnapshot.includes(secret), 'renderer settings snapshot must not contain plaintext tokens')
+    const usageRows = database.queryAll('SELECT token_key FROM paddle_ocr_daily_usage')
+    assert.ok(usageRows.length > 0 && usageRows.every(({ token_key }) => /^[a-f0-9]{64}$/.test(token_key)))
+    assert.ok(usageRows.every(({ token_key }) => !JSON.stringify(promoted).includes(token_key)), 'the renderer must see counts without credential fingerprints')
 
     database.closeDatabase()
     database = null

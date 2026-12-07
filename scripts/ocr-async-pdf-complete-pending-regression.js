@@ -8,6 +8,7 @@ function assert(condition, message) {
 const root = path.join(__dirname, '..')
 const ocrSource = fs.readFileSync(path.join(root, 'src', 'main', 'ocr.ts'), 'utf8')
 const ocrIpcSource = fs.readFileSync(path.join(root, 'src', 'main', 'ipc', 'ocr.ts'), 'utf8')
+const pdfProgressSource = fs.readFileSync(path.join(root, 'src', 'main', 'paddle-pdf-progress.ts'), 'utf8')
 const librarySource = fs.readFileSync(path.join(root, 'src', 'renderer', 'src', 'views', 'LibraryView.tsx'), 'utf8')
 
 assert(
@@ -23,12 +24,14 @@ assert(
   'Async PDF OCR should fail with a retryable message instead of polling forever at 100%',
 )
 assert(
-  ocrIpcSource.includes("phase: isAwaitingAsyncResult ? 'saving' : 'ocr'"),
-  'OCR IPC progress should switch 100% async PDF polling into the saving/waiting phase',
+  pdfProgressSource.includes("if (payload.awaitingResultFile) return 'waiting_result'")
+    && pdfProgressSource.includes("chunk.stage === 'waiting_result'")
+    && ocrIpcSource.includes('completedPages: savedAsyncPageCount'),
+  'Waiting for the cloud result must not advance the local saved-page count',
 )
 assert(
-  librarySource.includes("info.phase === 'saving' ? '停止等待' : '停止上传'"),
-  'Library progress UI should not label the 100% result-waiting phase as upload',
+  librarySource.includes('停止 OCR') && librarySource.includes('{pageProgress}'),
+  'Library progress should show page counts and describe stopping the OCR task',
 )
 
 console.log('OCR async PDF complete-pending regression passed.')

@@ -60,18 +60,21 @@ async function assertRootIdentity(identity: RootIdentity): Promise<void> {
 export async function scanCanonicalExternalFolder(
   rawRootPath: string,
   supportedExtensions: ReadonlySet<string>,
+  options: { excludeRoots?: string[]; signal?: AbortSignal } = {},
 ): Promise<CanonicalExternalFolderFile[]> {
   const root = await inspectRoot(rawRootPath)
   const pendingDirectories = [root.canonicalPath]
   const files: CanonicalExternalFolderFile[] = []
 
   while (pendingDirectories.length > 0) {
+    options.signal?.throwIfAborted()
     await assertRootIdentity(root)
     const currentDirectory = pendingDirectories.shift()
     if (!currentDirectory) continue
     const handle = await opendir(currentDirectory)
     try {
       while (true) {
+        options.signal?.throwIfAborted()
         const entry = await handle.read()
         if (!entry) break
         const candidatePath = resolve(currentDirectory, entry.name)
@@ -81,6 +84,7 @@ export async function scanCanonicalExternalFolder(
         const canonicalPath = await realpath(candidatePath).catch(() => '')
         if (!canonicalPath || !isInside(root.canonicalPath, canonicalPath)) continue
         if (linkInfo.isDirectory()) {
+          if (options.excludeRoots?.some((excluded) => isInside(excluded, canonicalPath))) continue
           pendingDirectories.push(canonicalPath)
           continue
         }

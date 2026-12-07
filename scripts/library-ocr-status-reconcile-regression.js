@@ -1,4 +1,9 @@
 const { _electron: electron } = require('playwright')
+const assertStrict = require('node:assert/strict')
+const { createServer } = require('node:http')
+const { createCanvas } = require('@napi-rs/canvas')
+const { DatabaseSync } = require('node:sqlite')
+const { PDFDocument, StandardFonts } = require('pdf-lib')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
@@ -45,6 +50,171 @@ async function importFilesWithCapabilities(win, filePaths) {
   } finally {
     await win.evaluate((id) => document.getElementById(id)?.remove(), inputId)
   }
+}
+
+async function verifyTimeoutResume(app, win, fixtureDir) {
+  const totalPages = 1170
+  const savedPages = 1156
+  const capturedPages = []
+  let signalRequest
+  const firstRequest = new Promise((resolve) => { signalRequest = resolve })
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const prompt = JSON.stringify(payload.messages)
+    const pageNum = Number(prompt.match(/原始第 (\d+) 页/)?.[1] || 0)
+    if (pageNum) {
+      capturedPages.push(pageNum)
+      signalRequest()
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+    const text = `OCR result for page ${pageNum || 1}`
+    const content = JSON.stringify({ text, layout_blocks: [{ words: text, label: 'text' }], toc_candidates: [] })
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const imagePath = path.join(fixtureDir, 'ocr-timeout-resume.png')
+    const fixturePath = path.join(fixtureDir, 'ocr-timeout-resume.json')
+    const canvas = createCanvas(180, 100)
+    const context = canvas.getContext('2d')
+    context.fillStyle = 'white'
+    context.fillRect(0, 0, 180, 100)
+    context.fillStyle = 'black'
+    context.fillText('Resume OCR fixture', 12, 32)
+    fs.writeFileSync(imagePath, canvas.toBuffer('image/png'))
+    fs.writeFileSync(fixturePath, JSON.stringify({
+      title: 'OCR timeout resume long document',
+      doc_type: 'book',
+      pages: Array.from({ length: totalPages }, (_, index) => ({
+        page_num: index + 1,
+        image_path: index >= savedPages ? imagePath : undefined,
+        proofed_text: index === 0 ? 'Preserve the saved correction.' : undefined,
+        proof_status: index === 0 ? 'completed' : 'pending',
+        ocr_result: { text: `Initial OCR page ${index + 1}` },
+      })),
+    }), 'utf8')
+
+    const [fixture] = await importFilesWithCapabilities(win, [fixturePath])
+    assert(fixture?.success, 'Timeout fixture failed to import')
+    const docId = fixture.id
+    const profileId = 'timeout-resume-fixture'
+    await win.evaluate(async ({ docId, savedPages, totalPages, profileId, baseUrl }) => {
+      const pages = await window.api.getDocumentPagesRange(docId, savedPages + 1, totalPages)
+      for (const page of pages) {
+        await window.api.updatePage(page.id, { ocr_text: '', ocr_result: null, ocr_status: 'pending' })
+      }
+      const profile = { id: profileId, name: 'Timeout fixture', provider: 'Custom', baseUrl, model: 'vision-fixture', apiKey: 'local-fixture-key' }
+      await window.api.testVisionOcrProviderConnection(profile)
+      await window.api.upsertVisionOcrProviderProfile(profile)
+      await window.api.switchVisionOcrProviderProfile(profileId)
+      await window.api.setSetting('ocr_document_timeout_minutes', '60')
+      window.ocrTimeoutFixtureEvents = []
+      window.api.onOcrStatusChanged((event) => {
+        if (event.docId === docId) window.ocrTimeoutFixtureEvents.push(event)
+      })
+    }, { docId, savedPages, totalPages, profileId, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
+
+    await app.evaluate(() => {
+      const originalSetTimeout = globalThis.setTimeout
+      globalThis.setTimeout = function (callback, delay, ...args) {
+        const handle = originalSetTimeout(callback, delay, ...args)
+        if (delay === 100 * 60_000 && !globalThis.fireOcrFixtureTimeout) {
+          globalThis.fireOcrFixtureTimeout = () => {
+            clearTimeout(handle)
+            callback(...args)
+          }
+          globalThis.setTimeout = originalSetTimeout
+        }
+        return handle
+      }
+    })
+    const batch = (id) => win.evaluate((docId) => window.api.batchOcr([docId], { engine: 'vision_model', concurrency: 1 }), id)
+    const firstBatch = batch(docId)
+    const requested = await Promise.race([firstRequest.then(() => true), firstBatch.then(() => false)])
+    assert(requested, 'The OCR task ended before it reached the fixture server')
+    await app.evaluate(() => globalThis.fireOcrFixtureTimeout())
+    assertStrict.equal(await firstBatch, 0)
+    const timedOutEvents = await win.evaluate(() => window.ocrTimeoutFixtureEvents.splice(0))
+    assert(timedOutEvents.some((event) => event.status === 'error' && event.completedPages === savedPages && event.totalPages === totalPages),
+      'Timeout must report saved pages from the database')
+    assert(timedOutEvents.at(-1)?.completedPages === savedPages, 'A later terminal event must retain the saved page count')
+
+    // The first provider calls can finish after the application's timeout.
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    capturedPages.length = 0
+    assertStrict.equal(await batch(docId), 1)
+    const resumedEvents = await win.evaluate(() => window.ocrTimeoutFixtureEvents)
+    const queuedEvents = resumedEvents.filter((event) => event.status === 'queued')
+    assert(queuedEvents.length > 0 && queuedEvents.every((event) => event.completedPages === savedPages && event.totalPages === totalPages),
+      'Queueing the resumed document must show the previously saved progress')
+    const pendingNumbers = Array.from({ length: totalPages - savedPages }, (_, index) => savedPages + index + 1)
+    assertStrict.deepEqual([...new Set(capturedPages)].sort((a, b) => a - b), pendingNumbers)
+    const firstPage = await win.evaluate((id) => window.api.getDocumentPagesRange(id, 1, 1), docId)
+    assertStrict.equal(firstPage[0]?.proofed_text, 'Preserve the saved correction.')
+    console.log(`OCR timeout resume passed: ${savedPages}/${totalPages} pages preserved, only the last ${pendingNumbers.length} pages requested.`)
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
+}
+
+async function verifyZeroPagePdfRecovery(win, fixtureDir, dataDir) {
+  const source = path.join(fixtureDir, 'zero-page-pdf-recovery.pdf')
+  const pdf = await PDFDocument.create()
+  const font = await pdf.embedFont(StandardFonts.Helvetica)
+  for (let pageNumber = 1; pageNumber <= 2; pageNumber += 1) {
+    const page = pdf.addPage([612, 792])
+    const lines = [
+      `Import recovery fixture with distinct PDF page number ${pageNumber}.`,
+      'This file contains searchable text and valid page coordinates.',
+      'Retry should recover this text after it reads the restored PDF.',
+    ]
+    lines.forEach((line, index) => page.drawText(line, { x: 54, y: 720 - index * 28, size: 12, font }))
+  }
+  fs.writeFileSync(source, await pdf.save())
+  const [imported] = await importFilesWithCapabilities(win, [source])
+  assert(imported?.success && imported.id, 'Could not import the PDF fixture')
+  const docId = imported.id
+  const detail = await win.evaluate((id) => window.api.getDocumentLight(id), docId)
+  assertStrict.equal(detail?.page_count, 2)
+  const managedFolder = path.join(dataDir, 'storage', docId)
+  assertStrict.equal(path.dirname(path.resolve(detail.file_path)), managedFolder)
+  fs.unlinkSync(detail.file_path)
+
+  const sqlite = new DatabaseSync(path.join(dataDir, 'db', 'gujismart.db'))
+  try {
+    sqlite.exec('PRAGMA busy_timeout = 3000; BEGIN IMMEDIATE')
+    sqlite.prepare('DELETE FROM pages WHERE doc_id = ?').run(docId)
+    sqlite.prepare(`UPDATE documents
+      SET page_count = 0, ocr_status = 'error', import_status = 'error',
+          metadata = json_remove(metadata, '$.pdf_page_count', '$.page_count')
+      WHERE id = ?`).run(docId)
+    sqlite.exec('COMMIT')
+  } finally {
+    sqlite.close()
+  }
+
+  const retry = () => win.evaluate((id) => window.api.batchOcr([id], { engine: 'paddle', concurrency: 1 }), docId)
+  assertStrict.equal(await retry(), 0)
+  const missing = await win.evaluate(async (id) => {
+    const page = await window.api.listDocumentsPage({ search: 'zero-page-pdf-recovery', searchFields: ['title'], limit: 10 })
+    return page.items.find((item) => item.id === id)
+  }, docId)
+  assertStrict.equal(missing?.pdf_asset_state, 'text_only')
+  assertStrict.match(missing?.error_message || '', /\u539f PDF \u7f3a\u5931/)
+
+  const [restored] = await importFilesWithCapabilities(win, [source])
+  assertStrict.equal(restored?.sourceType, 'restored-pdf')
+  assertStrict.equal(restored?.id, docId, 're-import must repair the existing document')
+  assertStrict.equal(await retry(), 1)
+  const repaired = await win.evaluate((id) => window.api.getDocumentLight(id), docId)
+  assertStrict.equal(repaired?.page_count, 2)
+  assertStrict.equal(repaired?.ocr_status, 'completed')
+  assertStrict.equal(repaired?.pages?.length, 2)
+  console.log('Zero-page PDF recovery passed: missing source reported, restored PDF reused the original record, and retry read both pages.')
 }
 
 async function run() {
@@ -367,6 +537,8 @@ async function run() {
       `Sidebar OCR repair count retained a manually repaired page: ${JSON.stringify(countsAfterStaleErrorRepair)}`,
     )
 
+    await verifyZeroPagePdfRecovery(win, userDataDir, dataDir)
+    await verifyTimeoutResume(app, win, userDataDir)
     console.log('Library OCR status reconcile regression passed.')
   } finally {
     await app.close()

@@ -1,5 +1,5 @@
-import { randomUUID } from 'crypto'
-import { queryOne, run } from './database'
+import { createHash, randomUUID } from 'crypto'
+import { queryAll, queryOne, run, runAsync } from './database'
 import {
   getCredentialPublicState,
   readProtectedSetting,
@@ -7,6 +7,7 @@ import {
   writeProtectedSetting,
 } from './settings-security'
 import type {
+  PaddleOcrTokenModelUsage,
   PaddleOcrTokenPoolEntry,
   PaddleOcrTokenPoolState,
   PaddleOcrTokenRuntimeStatus,
@@ -100,6 +101,31 @@ function getCredentialKey(id: string): string {
   if (id === PRIMARY_TOKEN_ID) return PRIMARY_CREDENTIAL_KEY
   if (!/^[a-f0-9-]{16,64}$/i.test(id)) throw new Error('PaddleOCR Token 标识无效')
   return `${TOKEN_CREDENTIAL_PREFIX}${id}`
+}
+
+function localUsageDay(now = new Date()): string {
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${now.getFullYear()}-${month}-${day}`
+}
+
+function usageTokenKey(token: string): string {
+  // The same credential can move from a backup slot to the primary slot.
+  return createHash('sha256').update('gujismart:paddle-ocr:usage:').update(token).digest('hex')
+}
+
+export async function recordPaddleOcrResultUsage(lease: PaddleOcrTokenLease, model: string, pages: number): Promise<void> {
+  if (!Number.isSafeInteger(pages) || pages <= 0) return
+  try {
+    await runAsync(
+      'INSERT INTO paddle_ocr_daily_usage (usage_day, token_key, model, pages) VALUES (?, ?, ?, ?) '
+      + 'ON CONFLICT(usage_day, token_key, model) DO UPDATE SET pages = pages + excluded.pages',
+      [localUsageDay(), usageTokenKey(lease.token), model, pages],
+      { maxWaitMs: 1500, activity: false },
+    )
+  } catch {
+    console.warn('[PaddleOCR] 无法保存本机用量记录')
+  }
 }
 
 /** Next local-calendar day shortly after midnight — skip exhausted tokens for the rest of today. */
@@ -373,8 +399,24 @@ export function getPaddleOcrTokenPoolState(): PaddleOcrTokenPoolState {
   hydrateRuntimeState()
   const configured = getConfiguredTokens()
   if (!configured.some((entry) => entry.id === activeTokenId && entry.enabled && !getRuntimeFailure(entry.id))) {
-    preferNextActiveToken()
-    persistRuntimeState()
+    const nextTokenId = configured.find((entry) => entry.enabled && !getRuntimeFailure(entry.id))?.id || null
+    if (activeTokenId !== nextTokenId) {
+      activeTokenId = nextTokenId
+      persistRuntimeState()
+    }
+  }
+  const usageDay = localUsageDay()
+  const todayUsage = new Map<string, PaddleOcrTokenModelUsage[]>()
+  if (configured.length) {
+    const rows = queryAll<PaddleOcrTokenModelUsage & { token_key: string }>(
+      'SELECT token_key, model, pages FROM paddle_ocr_daily_usage WHERE usage_day = ? ORDER BY model',
+      [usageDay],
+    )
+    for (const { token_key, model, pages } of rows) {
+      const usage = todayUsage.get(token_key) || []
+      usage.push({ model, pages })
+      todayUsage.set(token_key, usage)
+    }
   }
   const entries: PaddleOcrTokenPoolEntry[] = configured.map((entry) => {
     const credential = getCredentialPublicState(getCredentialKey(entry.id))
@@ -387,6 +429,7 @@ export function getPaddleOcrTokenPoolState(): PaddleOcrTokenPoolState {
       enabled: entry.enabled,
       primary: entry.primary,
       status,
+      todayUsage: todayUsage.get(usageTokenKey(entry.token)) || [],
       ...(failure && Number.isFinite(failure.until) ? { unavailableUntil: new Date(failure.until).toISOString() } : {}),
       ...(failure?.message ? { lastError: failure.message } : {}),
     }
@@ -396,6 +439,7 @@ export function getPaddleOcrTokenPoolState(): PaddleOcrTokenPoolState {
     activeTokenId,
     configuredCount: entries.length,
     enabledCount: entries.filter((entry) => entry.enabled).length,
+    usageDay,
   }
 }
 

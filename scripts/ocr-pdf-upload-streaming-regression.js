@@ -20,6 +20,7 @@ function readSource(filePath) {
 const root = path.join(__dirname, '..')
 const ocrSource = readSource(path.join(root, 'src', 'main', 'ocr.ts'))
 const ocrIpcSource = readSource(path.join(root, 'src', 'main', 'ipc', 'ocr.ts'))
+const pdfProgressSource = readSource(path.join(root, 'src', 'main', 'paddle-pdf-progress.ts'))
 const documentViewSource = readSource(path.join(root, 'src', 'renderer', 'src', 'views', 'DocumentView.tsx'))
 const librarySource = readSource(path.join(root, 'src', 'renderer', 'src', 'views', 'LibraryView.tsx'))
 const batchProcessorSource = readSource(path.join(root, 'src', 'main', 'batch-processor.ts'))
@@ -185,7 +186,7 @@ assert(
     && !asyncPdfOptionalPayloadBody.includes('merge_layout_blocks')
     && submitAsyncOcrJobBody.includes("formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))")
     && recognizePdfAsyncBody.includes('const optionalPayload = getAsyncPdfOptionalPayload(options?.ocrOptions, model)')
-    && recognizePdfAsyncBody.includes('{ pageRanges: chunk.pageRanges, optionalPayload }'),
+    && /pageRanges: chunk\.pageRanges,\s+optionalPayload,/.test(recognizePdfAsyncBody),
   'Async PDF OCR should send official camelCase PaddleOCR web settings that avoid ignored options and document-preprocessor coordinate drift.',
 )
 assert(
@@ -253,7 +254,9 @@ assert(
     && ocrSource.includes('提交队列已满')
     && submitAsyncOcrJobBody.includes('const queueBusy = isAsyncOcrQueueBusyError(failure)')
     && submitAsyncOcrJobBody.includes('maxAttempts = Math.max(maxAttempts, ASYNC_OCR_QUEUE_BUSY_RETRY_ATTEMPTS)')
-    && submitAsyncOcrJobBody.includes('? Math.min(60000, 5000 * 2 ** Math.min(4, attempt - 1))')
+    && submitAsyncOcrJobBody.includes('const pauseMs = Math.min(60_000, 5_000 * 2 ** Math.min(4, asyncPaddleQueueBusyStreak - 1))')
+    && submitAsyncOcrJobBody.includes('if (!accepted) releaseJobSlot?.()')
+    && !submitAsyncOcrJobBody.includes('activateAsyncPdfReliabilityMode()')
     && ocrSource.includes('if (isAsyncOcrQueueBusyError(failure)) return false'),
   'Async PDF OCR should wait and retry when PaddleOCR reports a full submission queue instead of marking documents failed.',
 )
@@ -349,29 +352,22 @@ const riskyPageImageHardIssueBody = sliceBetween(
   'page-image OCR quality guard',
 )
 assert(
-  recognizePdfAsyncBody.includes("status: 'uploading'")
-    && recognizePdfAsyncBody.includes("state: 'uploading'")
-    && recognizePdfAsyncBody.indexOf("status: 'uploading'") < recognizePdfAsyncBody.indexOf('await submitAsyncPdfJob('),
-  'Async PDF OCR should emit an uploading phase before the fetch upload blocks on the network.',
+  submitAsyncOcrJobBody.includes("submitOptions.onProgress?.('waiting_job_slot')")
+    && submitAsyncOcrJobBody.includes("submitOptions.onProgress?.('waiting_upload_slot')")
+    && submitAsyncOcrJobBody.indexOf("submitOptions.onProgress?.('waiting_upload_slot')") < submitAsyncOcrJobBody.indexOf('await asyncSubmitLimit.run(')
+    && submitAsyncOcrJobBody.indexOf('await asyncSubmitLimit.run(') < submitAsyncOcrJobBody.indexOf("submitOptions.onProgress?.('uploading')")
+    && submitAsyncOcrJobBody.indexOf("submitOptions.onProgress?.('uploading')") < submitAsyncOcrJobBody.indexOf('await fetchWithTimeout('),
+  'The PDF must wait for both scheduler gates before reporting a real upload.',
 )
 assert(
-  ocrIpcSource.includes('const asyncProgressMessage = isUploading && isFullFileUpload')
-    && ocrIpcSource.includes('const uploadModeMessage = isFullFileUpload')
-    && ocrIpcSource.includes('准备上传 PDF')
-    && ocrIpcSource.includes('PDF 已提交，等待处理')
-    && ocrIpcSource.includes('OCR 处理中')
-    && !ocrIpcSource.includes('不是本地逐页上传')
-    && !ocrIpcSource.includes('当前文档并发')
-    && !ocrIpcSource.includes('服务端处理中')
-    && !ocrIpcSource.includes('正在上传整本 PDF 到飞桨')
-    && !ocrIpcSource.includes('逐页图片 OCR')
-    && !ocrIpcSource.includes('上传设置')
-    && !ocrIpcSource.includes('getOcrImageUploadSettingsText')
-    && ocrIpcSource.includes('String(payload.fallbackReason || \'正在重新提交 PDF\')')
-    && ocrIpcSource.includes('const waitingResultFileMessage = awaitingResultFile')
-    && ocrIpcSource.includes('正在等待结果文件生成')
-    && ocrIpcSource.includes('message: fallbackRetryMessage || statusQueryRetryMessage || waitingResultFileMessage || uploadModeMessage || asyncProgressMessage || (isWaitingForServerQueue'),
-  'OCR IPC progress should use concise user-facing upload/server messages instead of debug explanations.',
+  ocrIpcSource.includes('pdfProgress.update(payload)')
+    && ocrIpcSource.includes('setInterval(emitPdfProgress, 5_000)')
+    && ocrIpcSource.includes('clearInterval(pdfProgressTimer)')
+    && ocrIpcSource.includes('completedPages: savedAsyncPageCount')
+    && pdfProgressSource.includes('正在等待结果文件生成')
+    && pdfProgressSource.includes('等待软件分配 OCR 名额')
+    && pdfProgressSource.includes('飞桨已受理，正在排队'),
+  'The UI should report saved pages and per-chunk activity even while a request is idle.',
 )
 assert(
   ocrSource.includes('function shouldRetryWholePdfUploadWithChunking')
@@ -532,7 +528,8 @@ assert(
     && ocrSource.includes('const ASYNC_PDF_RELIABILITY_MODE_COOLDOWN_MS = 10 * 60 * 1000')
     && ocrSource.includes('function activateAsyncPdfReliabilityMode')
     && ocrSource.includes('function isRecoverableAsyncJobError')
-    && recognizePdfAsyncBody.includes('normalizedChunkResults = await asyncPdfJobLimit(async () => {')
+    && recognizePdfAsyncBody.includes('pendingSubmission = await submitAsyncPdfJob(')
+    && recognizePdfAsyncBody.includes('pendingSubmission?.releaseJobSlot?.()')
     && recognizePdfAsyncBody.includes('const switchedToReliabilityMode = activateAsyncPdfReliabilityMode()')
     && recognizePdfAsyncBody.includes('已临时切换稳健模式并串行重试当前分片')
     && recognizePdfAsyncBody.includes('当前分片与服务端暂时失联')
@@ -583,11 +580,10 @@ assert(
   'Async PDF OCR should recover from whole-PDF jobs stuck at a partial page count by retrying original-PDF pageRanges chunks.',
 )
 assert(
-  ocrIpcSource.includes('function formatDurationMs')
-    && ocrIpcSource.includes('const statusQueryRetryMessage = payload.retryingStatusQuery')
-    && ocrIpcSource.includes('正在重新查询处理进度')
-    && ocrIpcSource.includes("phase: payload.retryingStatusQuery || isAwaitingAsyncResult")
-    && ocrIpcSource.includes('message: fallbackRetryMessage || statusQueryRetryMessage || waitingResultFileMessage || uploadModeMessage || asyncProgressMessage || (isWaitingForServerQueue'),
+  pdfProgressSource.includes("if (payload.retryingStatusQuery) return 'querying'")
+    && pdfProgressSource.includes('正在重查进度')
+    && pdfProgressSource.includes('formatStageElapsed(now - chunk.since)')
+    && ocrIpcSource.includes('const display = pdfProgress.describe()'),
   'OCR IPC progress should surface status-query retries with elapsed time instead of leaving documents at a silent 0% wait.',
 )
 assert(
@@ -622,7 +618,7 @@ assert(
   'Async PDF result normalization should not synchronously map every returned page payload at once',
 )
 assert(
-  recognizePdfAsyncBody.includes('return normalizeAsyncPdfChunkResults(pagePayloads, chunk, signal)'),
+  recognizePdfAsyncBody.includes('normalizedChunkResults = await normalizeAsyncPdfChunkResults(pagePayloads, chunk, signal)'),
   'Async PDF chunk processing should await cancelable chunked result normalization',
 )
 

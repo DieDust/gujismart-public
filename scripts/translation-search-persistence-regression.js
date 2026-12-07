@@ -140,6 +140,15 @@ async function run() {
       now,
     })
 
+    search.notifySearchContentChanged()
+    const immediatelySearchable = search.querySearchV2('persisted-translation-token', { docIds: [docId], translationScope: 'translation' })
+    assert.strictEqual(immediatelySearchable.totalHits, 1)
+    database.run("UPDATE page_translation_units SET translation_text = 'edited-translation-token' WHERE unit_id = 'tu_ready'")
+    search.notifySearchContentChanged()
+    assert.strictEqual(search.querySearchV2('persisted-translation-token', { docIds: [docId], translationScope: 'translation' }).totalHits, 0)
+    assert.strictEqual(search.querySearchV2('edited-translation-token', { docIds: [docId], translationScope: 'translation' }).totalHits, 1)
+    database.run("UPDATE page_translation_units SET translation_text = 'persisted-translation-token translated content' WHERE unit_id = 'tu_ready'")
+
     const indexed = search.reindexDocument(docId)
     assert.strictEqual(indexed.status, 'ready')
 

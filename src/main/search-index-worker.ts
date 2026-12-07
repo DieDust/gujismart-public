@@ -12,6 +12,7 @@ import {
 } from '../shared/manual-layout'
 import {
   BACKGROUND_REINDEX_DELETE_BATCH_SIZE,
+  BACKGROUND_REINDEX_DIRTY_PAGE_BATCH_SIZE,
   BACKGROUND_REINDEX_PAGE_BATCH_SIZE,
   BACKGROUND_REINDEX_NGRAM_WRITE_BATCH_SIZE,
   BACKGROUND_REINDEX_SEGMENT_WRITE_BATCH_SIZE,
@@ -24,9 +25,10 @@ import {
   SEARCH_NGRAM_MAX_POSITIONS_STORED,
   SEARCH_TRIGRAM_FTS_ENABLED,
 } from './search-index-constants'
-import { normalizeChineseSearchText } from './text-normalization'
+import { normalizeChineseSearchText, normalizeSearchCodeUnit } from './text-normalization'
 import { readPagePayloadValue, setPayloadDataDir } from './page-payload-files'
 import type { SearchIndexWorkerProgress, SearchIndexWorkerTask } from './search-index-worker-client'
+import { acknowledgeDirtySearchPages, type DirtySearchPage } from './search-index-dirty-pages'
 import type { SearchReindexDocumentResult } from '../shared/types'
 
 type NativeDatabase = Database.Database
@@ -106,7 +108,6 @@ interface SearchIndexSegmentDraft {
   sourceStart: number
   text: string
   normalizedText: string
-  offsetMap: number[]
   textHash: string
 }
 
@@ -223,106 +224,25 @@ function transaction(sqlite: NativeDatabase, fn: () => void): void {
   }
 }
 
-function getTableCreateSql(sqlite: NativeDatabase, tableName: string): string {
+function openWorkerDatabase(dbFilePath: string) {
+  const sqlite = new Database(dbFilePath, { fileMustExist: true, timeout: WORKER_DATABASE_BUSY_TIMEOUT_MS })
   try {
-    const row = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) as { sql?: string } | undefined
-    return String(row?.sql || '')
-  } catch {
-    return ''
-  }
-}
-
-function dropFtsTableIfNotExternalContent(sqlite: NativeDatabase, tableName: string): boolean {
-  const createSql = getTableCreateSql(sqlite, tableName).toLowerCase()
-  if (!createSql) return false
-  if (createSql.includes("content='search_index_segments'") || createSql.includes('content="search_index_segments"')) return false
-  sqlite.exec(`DROP TABLE IF EXISTS ${tableName}`)
-  return true
-}
-
-function openWorkerDatabase(dbFilePath: string): { sqlite: NativeDatabase; ftsAvailable: boolean; trigramFtsAvailable: boolean; recreatedSearchSegmentsFts: boolean } {
-  const sqlite = new Database(dbFilePath)
-  sqlite.pragma('foreign_keys = ON')
-  sqlite.pragma('journal_mode = WAL')
-  sqlite.pragma('synchronous = NORMAL')
-  sqlite.pragma(`busy_timeout = ${WORKER_DATABASE_BUSY_TIMEOUT_MS}`)
-  let ftsAvailable = false
-  let trigramFtsAvailable = false
-  let recreatedSearchSegmentsFts = false
-  try {
-    recreatedSearchSegmentsFts = dropFtsTableIfNotExternalContent(sqlite, 'search_segments_fts') || recreatedSearchSegmentsFts
-    sqlite.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS search_segments_fts USING fts5(
-        title,
-        normalized_text,
-        content='search_index_segments',
-        content_rowid='rowid'
-      );
-    `)
-    ftsAvailable = true
-  } catch {
-    ftsAvailable = false
-  }
-  if (ftsAvailable && SEARCH_TRIGRAM_FTS_ENABLED) {
-    try {
-      recreatedSearchSegmentsFts = dropFtsTableIfNotExternalContent(sqlite, 'search_segments_trigram') || recreatedSearchSegmentsFts
-      sqlite.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS search_segments_trigram USING fts5(
-          normalized_text,
-          content='search_index_segments',
-          content_rowid='rowid',
-          tokenize='trigram'
-        );
-      `)
-      trigramFtsAvailable = true
-    } catch {
-      trigramFtsAvailable = false
+    sqlite.pragma('foreign_keys = ON')
+    sqlite.pragma('synchronous = NORMAL')
+    sqlite.pragma('wal_autocheckpoint = 0')
+    const rows = queryAll<{ name: string }>(sqlite,
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('search_segments_fts', 'search_segments_trigram')",
+    )
+    const tables = new Set(rows.map((row) => row.name))
+    return {
+      sqlite,
+      ftsAvailable: tables.has('search_segments_fts'),
+      trigramFtsAvailable: SEARCH_TRIGRAM_FTS_ENABLED && tables.has('search_segments_trigram'),
     }
+  } catch (error) {
+    sqlite.close()
+    throw error
   }
-  if (recreatedSearchSegmentsFts) {
-    try {
-      runOn(sqlite, "INSERT INTO search_segments_fts(search_segments_fts) VALUES('rebuild')")
-      if (trigramFtsAvailable) {
-        runOn(sqlite, "INSERT INTO search_segments_trigram(search_segments_trigram) VALUES('rebuild')")
-      }
-    } catch {
-      // A worker can still rebuild the current document below; startup maintenance handles full rebuilds.
-    }
-  }
-  sqlite.exec(`
-    CREATE TABLE IF NOT EXISTS search_index_segments_staging (
-      job_id TEXT NOT NULL,
-      segment_id TEXT NOT NULL,
-      doc_id TEXT NOT NULL,
-      page_id TEXT,
-      page_num INTEGER,
-      source_kind TEXT DEFAULT 'page',
-      href TEXT,
-      title TEXT,
-      ordinal INTEGER DEFAULT 0,
-      source_start INTEGER DEFAULT 0,
-      text TEXT DEFAULT '',
-      normalized_text TEXT DEFAULT '',
-      offset_map TEXT DEFAULT '',
-      text_hash TEXT DEFAULT '',
-      updated_at TEXT,
-      PRIMARY KEY (job_id, segment_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS search_ngram_index_staging (
-      job_id TEXT NOT NULL,
-      gram TEXT NOT NULL,
-      segment_id TEXT NOT NULL,
-      doc_id TEXT NOT NULL,
-      positions TEXT NOT NULL,
-      hit_count INTEGER DEFAULT 0,
-      PRIMARY KEY (job_id, gram, segment_id)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_search_segments_staging_doc ON search_index_segments_staging(job_id, doc_id);
-    CREATE INDEX IF NOT EXISTS idx_search_ngram_staging_doc ON search_ngram_index_staging(job_id, doc_id);
-  `)
-  return { sqlite, ftsAvailable, trigramFtsAvailable, recreatedSearchSegmentsFts }
 }
 
 function createSearchIndexStagingJobId(docId: string): string {
@@ -341,18 +261,12 @@ function normalizeSearchText(value: string): string {
   return normalizeChineseSearchText(value)
 }
 
-function normalizeSearchTextWithOffsetMap(value: string): { text: string; offsets: number[] } {
-  const source = String(value || '')
-  const offsets: number[] = []
+function normalizeSegmentText(value: string): string {
   let normalized = ''
-  for (let index = 0; index < source.length; index += 1) {
-    const part = normalizeSearchText(source[index])
-    for (let partIndex = 0; partIndex < part.length; partIndex += 1) {
-      normalized += part[partIndex]
-      offsets.push(index)
-    }
+  for (let index = 0; index < value.length; index += 1) {
+    normalized += normalizeSearchCodeUnit(value.charCodeAt(index))
   }
-  return { text: normalized, offsets }
+  return normalized
 }
 
 function parseMaybeJson<T = unknown>(value: unknown): T | null {
@@ -634,16 +548,27 @@ function countIndexablePagesForDocument(sqlite: NativeDatabase, docId: string): 
   return Number(row?.count || 0)
 }
 
-function loadIndexablePagesForDocument(sqlite: NativeDatabase, docId: string, limit?: number, offset = 0): SearchPageRow[] {
+function loadIndexablePagesForDocument(
+  sqlite: NativeDatabase,
+  docId: string,
+  after?: Pick<SearchPageRow, 'page_num' | 'id'>,
+): SearchPageRow[] {
   const params: Array<string | number> = [docId]
-  let sql = `${INDEXABLE_PAGE_BASE_SELECT}
-     WHERE ${getIndexablePagesWhereClause()}
-     ORDER BY p.page_num ASC`
-  if (typeof limit === 'number') {
-    sql += ' LIMIT ? OFFSET ?'
-    params.push(Math.max(1, Math.floor(limit)), Math.max(0, Math.floor(offset)))
+  let cursor = ''
+  if (after) {
+    if (after.page_num === null) {
+      cursor = 'AND (p.page_num IS NOT NULL OR p.id > ?)'
+      params.push(after.id)
+    } else {
+      cursor = 'AND (p.page_num, p.id) > (?, ?)'
+      params.push(after.page_num, after.id)
+    }
   }
-  return queryAll<SearchPageRow>(sqlite, sql, params)
+  return queryAll<SearchPageRow>(sqlite,
+    `${INDEXABLE_PAGE_BASE_SELECT} WHERE ${getIndexablePagesWhereClause()} ${cursor}
+     ORDER BY p.page_num ASC, p.id ASC LIMIT ?`,
+    [...params, BACKGROUND_REINDEX_PAGE_BATCH_SIZE],
+  )
 }
 
 async function deleteRowsByJobIdInBackground(sqlite: NativeDatabase, tableName: SearchIndexStagingTable, jobId: string, sliceStartedAt: number): Promise<number> {
@@ -739,7 +664,7 @@ function buildSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string, pa
     const pageNum = Number(page.page_num || index + 1)
     return getLayoutBlockSearchSegments(layoutBlocks).flatMap((segment, segmentIndex) => (
       splitSearchIndexText(segment.text).map((part) => {
-        const normalized = normalizeSearchTextWithOffsetMap(part.text)
+        const normalizedText = normalizeSegmentText(part.text)
         const segmentKey = segment.blockId ? encodeURIComponent(segment.blockId) : `ocr-${segmentIndex}`
         const locationKey = segment.blockId
           ? createManualLayoutLocationKey(segment.blockId, segment.location)
@@ -754,9 +679,8 @@ function buildSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string, pa
           ordinal: index * 1000 + segmentIndex + part.partIndex / 1000,
           sourceStart: part.originalStart,
           text: part.text,
-          normalizedText: normalized.text,
-          offsetMap: normalized.offsets,
-          textHash: hashText(`${docId}:${page.id}:${segment.blockId || segmentIndex}:${part.originalStart}:${normalized.text}:${locationKey || ''}`),
+          normalizedText,
+          textHash: hashText(`${docId}:${page.id}:${segment.blockId || segmentIndex}:${part.originalStart}:${normalizedText}:${locationKey || ''}`),
         }
       })
     ))
@@ -767,7 +691,7 @@ function buildSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string, pa
   const pageId = String(page.id || '')
   const pageNum = Number(page.page_num || index + 1)
   return splitSearchIndexText(text).map((part) => {
-    const normalized = normalizeSearchTextWithOffsetMap(part.text)
+    const normalizedText = normalizeSegmentText(part.text)
     return {
       segmentId: `${docId}:${page.id || index}:${part.partIndex}`,
       pageId,
@@ -778,14 +702,13 @@ function buildSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string, pa
       ordinal: index * 1000 + part.partIndex,
       sourceStart: part.originalStart,
       text: part.text,
-      normalizedText: normalized.text,
-      offsetMap: normalized.offsets,
-      textHash: hashText(`${docId}:${page.id}:${part.originalStart}:${normalized.text}`),
+      normalizedText,
+      textHash: hashText(`${docId}:${page.id}:${part.originalStart}:${normalizedText}`),
     }
   })
 }
 
-function buildTranslationSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string): SearchIndexSegmentDraft[] {
+function buildTranslationSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId: string, pageIds?: string[]): SearchIndexSegmentDraft[] {
   const rows = queryAll<{
     page_id: string
     page_num: number
@@ -798,16 +721,17 @@ function buildTranslationSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId:
     `SELECT page_id, page_num, unit_id, block_id, unit_order, translation_text
      FROM page_translation_units
      WHERE doc_id = ?
+       ${pageIds ? `AND page_id IN (${pageIds.map(() => '?').join(', ')})` : ''}
        AND status = 'ready'
        AND stale = 0
        AND skipped = 0
        AND TRIM(COALESCE(translation_text, '')) <> ''
      ORDER BY page_num, unit_order`,
-    [docId],
+    [docId, ...(pageIds || [])],
   )
   return rows.map((row) => {
     const text = String(row.translation_text || '').trim()
-    const normalized = normalizeSearchTextWithOffsetMap(text)
+    const normalizedText = normalizeSegmentText(text)
     return {
       segmentId: `translation:${row.unit_id}:${row.block_id}`,
       pageId: row.page_id,
@@ -818,9 +742,8 @@ function buildTranslationSearchIndexSegmentDrafts(sqlite: NativeDatabase, docId:
       ordinal: Math.max(0, Number(row.page_num || 1) - 1) * 1000 + 500 + Number(row.unit_order || 0),
       sourceStart: 0,
       text,
-      normalizedText: normalized.text,
-      offsetMap: normalized.offsets,
-      textHash: hashText(`${docId}:${row.unit_id}:${normalized.text}`),
+      normalizedText,
+      textHash: hashText(`${docId}:${row.unit_id}:${normalizedText}`),
     }
   })
 }
@@ -842,9 +765,9 @@ function insertSearchIndexSegmentDraftIntoStaging(sqlite: NativeDatabase, jobId:
       segment.title,
       segment.ordinal,
       segment.sourceStart,
-      segment.text,
+      segment.text.slice(0, SEARCH_INDEX_SEGMENT_STORED_TEXT_MAX_CHARS),
       segment.normalizedText,
-      JSON.stringify(segment.offsetMap),
+      '',
       segment.textHash,
       now,
     ],
@@ -885,38 +808,60 @@ async function insertSearchNgramsForStagedSegmentInBackground(sqlite: NativeData
   return nextSliceStartedAt
 }
 
+type SearchIndexConnection = ReturnType<typeof openWorkerDatabase>
+
+function updateSegmentFts(
+  connection: SearchIndexConnection,
+  where: string,
+  params: string[],
+  action: 'insert' | 'delete',
+): void {
+  const { sqlite, ftsAvailable, trigramFtsAvailable } = connection
+  const deleting = action === 'delete'
+  const command = deleting ? "'delete', " : ''
+  const from = `FROM search_index_segments WHERE ${where}
+    AND TRIM(COALESCE(normalized_text, text, '')) != ''`
+  // An older library can have segments without postings after an FTS format
+  // upgrade. FTS5 requires delete commands only for rows previously inserted.
+  const indexedRows = (table: string): string => deleting
+    ? `AND EXISTS (SELECT 1 FROM ${table}_docsize WHERE id = search_index_segments.rowid)`
+    : ''
+  if (ftsAvailable) {
+    runOn(sqlite,
+      `INSERT INTO search_segments_fts(${deleting ? 'search_segments_fts, ' : ''}rowid, title, normalized_text)
+       SELECT ${command}rowid, COALESCE(title, ''), COALESCE(normalized_text, text, '') ${from} ${indexedRows('search_segments_fts')}`,
+      params,
+    )
+  }
+  if (trigramFtsAvailable) {
+    runOn(sqlite,
+      `INSERT INTO search_segments_trigram(${deleting ? 'search_segments_trigram, ' : ''}rowid, normalized_text)
+       SELECT ${command}rowid, COALESCE(normalized_text, text, '') ${from} ${indexedRows('search_segments_trigram')}`,
+      params,
+    )
+  }
+}
+
+function documentIsActive(sqlite: NativeDatabase, docId: string): boolean {
+  return !!queryOne(sqlite,
+    `SELECT 1 FROM documents d WHERE d.id = ? AND ${activeDocumentCondition('d')}`,
+    [docId],
+  )
+}
+
 function commitStagedSearchIndexForDocument(
-  sqlite: NativeDatabase,
+  connection: SearchIndexConnection,
   jobId: string,
   docId: string,
   sourceHash: string,
   segmentCount: number,
   now: string,
-  ftsAvailable: boolean,
-  trigramFtsAvailable: boolean,
-  skipFtsDelete = false,
+  dirtyPages: DirtySearchPage[],
 ): void {
+  const { sqlite } = connection
   transaction(sqlite, () => {
-    if (ftsAvailable && !skipFtsDelete) {
-      runOn(
-        sqlite,
-        `INSERT INTO search_segments_fts(search_segments_fts, rowid, title, normalized_text)
-         SELECT 'delete', rowid, COALESCE(title, ''), COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId],
-      )
-    }
-    if (trigramFtsAvailable && !skipFtsDelete) {
-      runOn(
-        sqlite,
-        `INSERT INTO search_segments_trigram(search_segments_trigram, rowid, normalized_text)
-         SELECT 'delete', rowid, COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId],
-      )
-    }
+    if (!documentIsActive(sqlite, docId)) return
+    updateSegmentFts(connection, 'doc_id = ?', [docId], 'delete')
     runOn(sqlite, 'DELETE FROM search_ngram_index WHERE doc_id = ?', [docId])
     runOn(sqlite, 'DELETE FROM search_index_segments WHERE doc_id = ?', [docId])
     runOn(
@@ -947,26 +892,7 @@ function commitStagedSearchIndexForDocument(
        WHERE job_id = ?`,
       [jobId],
     )
-    if (ftsAvailable) {
-      runOn(
-        sqlite,
-        `INSERT INTO search_segments_fts (rowid, title, normalized_text)
-         SELECT rowid, COALESCE(title, ''), COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId],
-      )
-    }
-    if (trigramFtsAvailable) {
-      runOn(
-        sqlite,
-        `INSERT INTO search_segments_trigram (rowid, normalized_text)
-         SELECT rowid, COALESCE(normalized_text, text, '')
-         FROM search_index_segments
-         WHERE doc_id = ? AND TRIM(COALESCE(normalized_text, text, '')) != ''`,
-        [docId],
-      )
-    }
+    updateSegmentFts(connection, 'doc_id = ?', [docId], 'insert')
     runOn(
       sqlite,
       `INSERT INTO search_index_status (doc_id, status, source_hash, segment_count, error_message, indexed_at, updated_at)
@@ -980,6 +906,7 @@ function commitStagedSearchIndexForDocument(
          updated_at = excluded.updated_at`,
       [docId, 'ready', sourceHash, segmentCount, null, now, now],
     )
+    acknowledgeDirtySearchPages(sqlite, dirtyPages)
   })
 
   try {
@@ -992,11 +919,94 @@ function commitStagedSearchIndexForDocument(
   }
 }
 
+function reindexDirtyPages(
+  connection: SearchIndexConnection,
+  docId: string,
+  previousCount?: number,
+): SearchReindexDocumentResult {
+  const { sqlite } = connection
+  const dirtyPages = queryAll<DirtySearchPage>(sqlite,
+    'SELECT page_id, revision FROM search_index_dirty_pages WHERE doc_id = ? ORDER BY page_id LIMIT ?',
+    [docId, BACKGROUND_REINDEX_DIRTY_PAGE_BATCH_SIZE],
+  )
+  if (dirtyPages.length === 0) return { docId, status: 'ready', segmentCount: previousCount ?? 0 }
+  const pageIds = dirtyPages.map((page) => page.page_id)
+  const pages = queryAll<SearchPageRow>(sqlite,
+    `${INDEXABLE_PAGE_BASE_SELECT}
+     WHERE ${getIndexablePagesWhereClause()} AND p.id IN (${pageIds.map(() => '?').join(', ')})`,
+    [docId, ...pageIds],
+  )
+  const segments = [
+    ...pages.flatMap((page) => buildSearchIndexSegmentDrafts(sqlite, docId, page, Math.max(0, Number(page.page_num || 1) - 1))),
+    ...buildTranslationSearchIndexSegmentDrafts(sqlite, docId, pageIds),
+  ]
+  let segmentCount = previousCount ?? 0
+  const now = new Date().toISOString()
+  transaction(sqlite, () => {
+    if (!documentIsActive(sqlite, docId)) return
+    // A save arriving during extraction keeps its own queue entry. Publish and
+    // acknowledge only the revisions that supplied these drafts.
+    const readRevision = sqlite.prepare('SELECT revision FROM search_index_dirty_pages WHERE page_id = ?')
+    const current = dirtyPages.filter((page) => (
+      (readRevision.get(page.page_id) as { revision: string } | undefined)?.revision === page.revision
+    ))
+    if (current.length === 0) return
+    const currentIds = new Set(current.map((page) => page.page_id))
+    const where = `doc_id = ? AND page_id IN (${current.map(() => '?').join(', ')})`
+    const params = [docId, ...currentIds]
+    updateSegmentFts(connection, where, params, 'delete')
+    // Foreign-key cascading also removes any legacy ngram rows for these segments.
+    runOn(sqlite, `DELETE FROM search_index_segments WHERE ${where}`, params)
+    const insert = sqlite.prepare(`INSERT INTO search_index_segments (
+      segment_id, doc_id, page_id, page_num, source_kind, href, title, ordinal, source_start, text, normalized_text, text_hash, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    for (const segment of segments) {
+      if (!currentIds.has(segment.pageId)) continue
+      insert.run(
+        segment.segmentId, docId, segment.pageId, segment.pageNum, segment.sourceKind, segment.href, segment.title,
+        segment.ordinal, segment.sourceStart, segment.text.slice(0, SEARCH_INDEX_SEGMENT_STORED_TEXT_MAX_CHARS),
+        segment.normalizedText, segment.textHash, now,
+      )
+    }
+    updateSegmentFts(connection, where, params, 'insert')
+    acknowledgeDirtySearchPages(sqlite, current)
+    if (previousCount === undefined || !queryOne(sqlite, 'SELECT 1 FROM search_index_dirty_pages WHERE doc_id = ? LIMIT 1', [docId])) {
+      const hashes = queryAll<{ text_hash: string }>(sqlite,
+        `SELECT text_hash FROM search_index_segments WHERE doc_id = ?
+         ORDER BY CASE WHEN source_kind = 'translation' THEN 1 ELSE 0 END, page_num, ordinal, segment_id`, [docId],
+      ).map((row) => row.text_hash || '')
+      segmentCount = hashes.length
+      updateSearchIndexStatus(sqlite, docId, 'ready', { sourceHash: versionedSourceHash(hashes), segmentCount, indexedAt: now })
+    } else {
+      runOn(sqlite, "UPDATE search_generation_state SET generation = generation + 1 WHERE scope = 'library'")
+    }
+  })
+  return { docId, status: 'ready', segmentCount }
+}
+
+function canBuildIndexFromDirtyPages(sqlite: NativeDatabase, docId: string): boolean {
+  if (queryOne(sqlite, 'SELECT 1 FROM search_index_segments WHERE doc_id = ? LIMIT 1', [docId])) return false
+  // Fresh imports already journal every available page. A pre-upgrade document
+  // may have additional text and needs one complete pass to establish a baseline.
+  return !queryOne(sqlite,
+    `SELECT 1 FROM pages p JOIN documents d ON d.id = p.doc_id
+     WHERE ${getIndexablePagesWhereClause()}
+       AND NOT EXISTS (SELECT 1 FROM search_index_dirty_pages q WHERE q.page_id = p.id)
+     UNION ALL
+     SELECT 1 FROM page_translation_units u
+     WHERE u.doc_id = ? AND u.status = 'ready' AND u.stale = 0 AND u.skipped = 0
+       AND TRIM(COALESCE(u.translation_text, '')) <> ''
+       AND NOT EXISTS (SELECT 1 FROM search_index_dirty_pages q WHERE q.page_id = u.page_id)
+     LIMIT 1`, [docId, docId],
+  )
+}
+
 async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReindexDocumentResult> {
   if (task.dataDir) {
     setPayloadDataDir(task.dataDir)
   }
-  const { sqlite, ftsAvailable, trigramFtsAvailable, recreatedSearchSegmentsFts } = openWorkerDatabase(task.dbFilePath)
+  const connection = openWorkerDatabase(task.dbFilePath)
+  const { sqlite } = connection
   const { docId, totalCount, completedCount } = task
   let stagingJobId = ''
   try {
@@ -1005,7 +1015,19 @@ async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReind
     if (isDeletingImportStatus(doc.import_status)) {
       return { docId, status: 'skipped', segmentCount: 0, error: '文献正在后台删除' }
     }
+    if (task.incremental) {
+      const status = queryOne<{ status: string; source_hash: string; segment_count: number }>(sqlite,
+        'SELECT status, source_hash, segment_count FROM search_index_status WHERE doc_id = ?', [docId])
+      if (status?.status === 'ready' && status.source_hash?.startsWith(`${SEARCH_INDEX_VERSION}:`)) {
+        return reindexDirtyPages(connection, docId, status.segment_count)
+      }
+      if (canBuildIndexFromDirtyPages(sqlite, docId)) {
+        return reindexDirtyPages(connection, docId)
+      }
+    }
 
+    const dirtyPages = queryAll<DirtySearchPage>(sqlite,
+      'SELECT page_id, revision FROM search_index_dirty_pages WHERE doc_id = ?', [docId])
     const now = new Date().toISOString()
     stagingJobId = createSearchIndexStagingJobId(docId)
     updateSearchIndexStatus(sqlite, docId, 'processing')
@@ -1023,10 +1045,14 @@ async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReind
     let segmentCount = 0
     let processedPages = 0
     let sliceStartedAt = await cleanupSearchIndexStagingRows(sqlite, stagingJobId, Date.now())
-    for (let offset = 0; ; offset += BACKGROUND_REINDEX_PAGE_BATCH_SIZE) {
-      const pages = loadIndexablePagesForDocument(sqlite, docId, BACKGROUND_REINDEX_PAGE_BATCH_SIZE, offset)
+    let after: SearchPageRow | undefined
+    for (;;) {
+      const pages = loadIndexablePagesForDocument(sqlite, docId, after)
       if (pages.length === 0) break
-      const segments = pages.flatMap((page, pageIndex) => buildSearchIndexSegmentDrafts(sqlite, docId, page, offset + pageIndex))
+      after = pages[pages.length - 1]
+      const segments = pages.flatMap((page, pageIndex) => buildSearchIndexSegmentDrafts(
+        sqlite, docId, page, Math.max(0, Number(page.page_num || processedPages + pageIndex + 1) - 1),
+      ))
       for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += BACKGROUND_REINDEX_SEGMENT_WRITE_BATCH_SIZE) {
         const segmentChunk = segments.slice(segmentIndex, segmentIndex + BACKGROUND_REINDEX_SEGMENT_WRITE_BATCH_SIZE)
         transaction(sqlite, () => {
@@ -1066,7 +1092,7 @@ async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReind
 
     const readyAt = new Date().toISOString()
     const sourceHash = versionedSourceHash(segmentHashes)
-    commitStagedSearchIndexForDocument(sqlite, stagingJobId, docId, sourceHash, segmentCount, readyAt, ftsAvailable, trigramFtsAvailable, recreatedSearchSegmentsFts)
+    commitStagedSearchIndexForDocument(connection, stagingJobId, docId, sourceHash, segmentCount, readyAt, dirtyPages)
     return { docId, status: 'ready', segmentCount }
   } catch (error: unknown) {
     const errorMessage = getErrorMessage(error)
@@ -1077,7 +1103,7 @@ async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReind
         console.warn('[SearchWorker] Failed to clean staged search index rows', cleanupError)
       }
     }
-    updateSearchIndexStatus(sqlite, docId, 'error', { errorMessage })
+    if (documentIsActive(sqlite, docId)) updateSearchIndexStatus(sqlite, docId, 'error', { errorMessage })
     return { docId, status: 'error', segmentCount: 0, error: errorMessage }
   } finally {
     sqlite.close()

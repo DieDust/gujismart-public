@@ -1,6 +1,6 @@
 {
   "name": "gujismart",
-  "version": "1.2.37",
+  "version": "1.2.38",
   "description": "文献管理（GujiSmart） - 面向古籍与通用文献的研究工作台",
   "main": "./out/main/index.js",
   "author": "DieDust",
@@ -326,7 +326,7 @@
     "postcss": "^8.5.23",
     "minimatch@>=7": "^11.0.8",
     "source-map-js": "^1.2.2",
-    "tar": "^7.5.22",
+    "tar": "^8.1.4",
     "undici@6": "^6.29.1"
   }
 }

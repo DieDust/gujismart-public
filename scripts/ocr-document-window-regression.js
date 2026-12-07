@@ -256,20 +256,22 @@ async function main() {
     manualBatchHandler.indexOf("message: 'OCR 正在写入队列'")
       < manualBatchHandler.indexOf('await transactionAsync(() => {')
       && manualBatchHandler.indexOf('await transactionAsync(() => {')
-        < manualBatchHandler.indexOf('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency)')
-      && manualBatchHandler.indexOf('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency)')
+        < manualBatchHandler.indexOf('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency, options)')
+      && manualBatchHandler.indexOf('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency, options)')
         < manualBatchHandler.indexOf("['queued', 'processing', 'pending', null, now, ...persistedChunk]"),
     'Manual OCR should publish queue entry before atomically persisting recovery and document state under the acquired writer lock',
   )
   assert.ok(
     !manualBatchHandler.includes('transactionAsync(() => undefined')
       && ocrIpc.includes('async function updateRecoverableBatchOcrItem(')
-      && ocrIpc.includes("await updateRecoverableBatchOcrItem(recoverableQueueItemIdsByDocId, docId, 'processing')")
+      && manualBatchHandler.indexOf('await claimRecoverableBatchOcrItem(itemId, docId, controller)') >= 0
+      && manualBatchHandler.indexOf('await claimRecoverableBatchOcrItem(itemId, docId, controller)')
+        < manualBatchHandler.indexOf('await runDocumentOcrWithWallTimeout(')
       && ocrIpc.includes('OCR_QUEUE_WRITER_MAX_WAIT_MS = 5 * 60 * 1000')
       && ocrIpc.includes('OCR_QUEUE_STATUS_MAX_WAIT_MS = 5 * 1000')
       && ocrIpc.includes('maxWaitMs: OCR_QUEUE_STATUS_MAX_WAIT_MS')
       && ocrIpc.includes('Deferred recoverable queue status update'),
-    'Initial queue persistence may wait for SQLite, but per-book recovery bookkeeping must fail open after a short wait',
+    'Manual OCR must own its persisted lease before sending recognition work, with a bounded writer wait',
   )
   assert.ok(
     ocrIpc.includes('onWorkerError?: (item: T, index: number, error: unknown)')

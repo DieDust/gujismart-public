@@ -221,7 +221,8 @@ interface SourcePageReaderProps {
   onDocumentMetadataChange?: (metadata: JsonRecord) => void
   onTranslateCurrentPage?: (payload: ReaderTranslationPayload, options?: ReaderTranslationOptions) => void
   onTranslationModeChange?: (mode: TranslationMode) => void
-  onUpdateTranslationUnit?: (pageId: string, unitId: string, translationText: string) => Promise<void> | void
+  onUpdateTranslationUnit?: (pageId: string, unitId: string, translationText: string, expectedRevisionId: string | null) => Promise<void> | void
+  onOpenBookGlossary?: () => void
   onRetranslateTranslationUnit?: (payload: ReaderTranslationPayload, unitId: string) => Promise<void> | void
   onTranslationGlossaryProjectChange?: (projectId: string) => void
   onAddSelectedTerm?: () => void
@@ -3051,6 +3052,7 @@ export default function SourcePageReader({
   onTranslateCurrentPage,
   onTranslationModeChange,
   onUpdateTranslationUnit,
+  onOpenBookGlossary,
   onRetranslateTranslationUnit,
   onTranslationGlossaryProjectChange,
   onAddSelectedTerm,
@@ -3068,6 +3070,7 @@ export default function SourcePageReader({
   const [lineHeight, setLineHeight] = useState(1.9)
   const [theme, setTheme] = useState<ReaderTheme>('paper')
   const [translationOpen, setTranslationOpen] = useState(false)
+  const automaticTranslation = useRef<{ pageId: string; text: string; queued: Set<string> } | null>(null)
   const [activeParallelSegmentId, setActiveParallelSegmentId] = useState('')
   const [localSearchInput, setLocalSearchInput] = useState(searchKeyword)
   const [localSearchEngine, setLocalSearchEngine] = useState<'fulltext' | 'vector'>(
@@ -3202,12 +3205,8 @@ export default function SourcePageReader({
   const translationPageTitle = translationPage ? getReaderPageHeaderTitle(translationPage, translationPageIndex) : ''
   const translationPageLabel = translationPage ? (isEbook ? `阅读页 ${translationPageIndex + 1}/${pageCount}` : `第 ${translationPage.page_num || translationPageIndex + 1}/${pageCount} 页`) : ''
   const pageStep = translationOpen ? 1 : viewMode === 'spread' ? 2 : 1
-  const queuedTranslationPages = useMemo(() => {
-    if (!translationOpen) return []
-    return [translationPageIndex, translationPageIndex + 1, translationPageIndex + 2]
-      .map((index) => sortedPages[index])
-      .filter((page): page is ReaderSourcePageWithId => isReaderSourcePageWithId(page) && Boolean(getCanonicalTranslationPageText(page, aiLayoutEnabled, aiLayoutByPageId)))
-  }, [aiLayoutByPageId, aiLayoutEnabled, sortedPages, translationOpen, translationPageIndex])
+  const translationCachePageId = getTranslationCachePageId(translationPage)
+  const translationPageNum = Number(translationPage?.page_num || translationPageIndex + 1)
   const visibleAiLoadingCount = visiblePages.filter((page) => {
     const pageId = page?.id
     return Boolean(pageId && aiLayoutLoading[pageId] && !aiLayoutByPageId[pageId])
@@ -3431,22 +3430,32 @@ export default function SourcePageReader({
   }, [aiLayoutByPageId, aiLayoutEnabled, bookTranslationRequest, onTranslateCurrentPage, sortedPages])
 
   useEffect(() => {
-    if (!translationOpen || !queuedTranslationPages.length) return
-    queuedTranslationPages.forEach((page, index) => {
-      const text = getCanonicalTranslationPageText(page, aiLayoutEnabled, aiLayoutByPageId)
-      if (!text) return
-      onTranslateCurrentPage?.(
-        {
-          pageId: page.id,
-          readerPageKey: page.id,
-          cachePageId: getTranslationCachePageId(page),
-          pageNum: Number(page.page_num || translationPageIndex + index + 1),
-          text,
-        },
-        { priority: index === 0 ? 'current' : 'prefetch' },
+    if (!translationOpen) {
+      automaticTranslation.current = null
+      return
+    }
+    if (!translationPageId || !translationSourceText || !onTranslateCurrentPage) return
+    const previous = automaticTranslation.current
+    const samePage = previous?.pageId === translationPageId && previous.text === translationSourceText
+    const queued = samePage ? previous.queued : new Set<string>()
+    if (!samePage) {
+      automaticTranslation.current = { pageId: translationPageId, text: translationSourceText, queued }
+      onTranslateCurrentPage(
+        { pageId: translationPageId, cachePageId: translationCachePageId, pageNum: translationPageNum, text: translationSourceText },
+        { priority: 'current', missingOnly: true },
       )
-    })
-  }, [aiLayoutByPageId, aiLayoutEnabled, onTranslateCurrentPage, queuedTranslationPages, translationOpen, translationPageIndex])
+    }
+    for (const page of sortedPages.slice(translationPageIndex + 1, translationPageIndex + 3)) {
+      if (!isReaderSourcePageWithId(page) || queued.has(page.id)) continue
+      const text = getCanonicalTranslationPageText(page, aiLayoutEnabled, aiLayoutByPageId)
+      if (!text) continue
+      queued.add(page.id)
+      onTranslateCurrentPage({
+        pageId: page.id, cachePageId: getTranslationCachePageId(page), pageNum: Number(page.page_num || 0), text,
+      }, { priority: 'prefetch', missingOnly: true })
+    }
+  }, [aiLayoutByPageId, aiLayoutEnabled, onTranslateCurrentPage, sortedPages, translationCachePageId, translationOpen,
+    translationPageId, translationPageIndex, translationPageNum, translationSourceText])
 
   useEffect(() => {
     setSessionSearchCursor(effectiveSearchSession?.activeHitIndex ?? -1)
@@ -5442,25 +5451,12 @@ export default function SourcePageReader({
             checked={translationOpen}
             disabled={!translationPageId || !translationSourceText}
             loading={activeTranslationLoading}
-            onChange={(checked) => {
-              setTranslationOpen(checked)
-              if (checked && translationPageId && translationPage && translationSourceText) {
-                onTranslateCurrentPage?.(
-                  {
-                    pageId: translationPageId,
-                    readerPageKey: translationPageId,
-                    cachePageId: getTranslationCachePageId(translationPage),
-                    pageNum: Number(translationPage.page_num || translationPageIndex + 1),
-                    text: translationSourceText,
-                  },
-                  { priority: 'current' },
-                )
-              }
-            }}
+            onChange={setTranslationOpen}
           />
-          <span style={{ color: translationOpen ? '#d6a85f' : 'var(--gs-text-secondary)', fontSize: 12 }}>翻译模式</span>
+          <span style={{ color: translationOpen ? '#d6a85f' : 'var(--gs-text-secondary)', fontSize: 12 }}>原译对照</span>
           {translationOpen ? (
             <>
+              {onOpenBookGlossary ? <Button size="small" onClick={onOpenBookGlossary}>本书术语</Button> : null}
               <Segmented
                 size="small"
                 value={translationMode}
@@ -5617,7 +5613,7 @@ export default function SourcePageReader({
                   onActiveSegmentChange={setActiveParallelSegmentId}
                   onSelectedTextChange={onSelectedTextChange}
                   onUpdateUnit={onUpdateTranslationUnit
-                    ? (unitId, translationText) => onUpdateTranslationUnit(translationPageId || '', unitId, translationText)
+                    ? (unitId, translationText, revisionId) => onUpdateTranslationUnit(translationPageId || '', unitId, translationText, revisionId)
                     : undefined}
                   onRetranslateUnit={onRetranslateTranslationUnit && translationPage
                     ? (unitId) => onRetranslateTranslationUnit({
@@ -5627,6 +5623,12 @@ export default function SourcePageReader({
                         pageNum: Number(translationPage.page_num || translationPageIndex + 1),
                         text: translationSourceText,
                       }, unitId)
+                    : undefined}
+                  onResumePage={onTranslateCurrentPage && translationPageId
+                    ? () => onTranslateCurrentPage(
+                        { pageId: translationPageId, cachePageId: translationCachePageId, pageNum: translationPageNum, text: translationSourceText },
+                        { priority: 'current', missingOnly: true },
+                      )
                     : undefined}
                   onClose={() => setTranslationOpen(false)}
                 />

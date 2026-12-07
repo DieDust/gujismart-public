@@ -28,3 +28,28 @@ export function ensureLibraryFolder(
   )
   return queryOne<Folder>('SELECT * FROM folders WHERE id = ?', [id])!
 }
+
+export function findLibraryImportRoot(projectId: string, parentId: string | null, rootPath: string, rootName: string): { id: string | null; name: string; mapped: boolean } {
+  const prior = queryOne<Pick<Folder, 'id' | 'name'>>(
+    'SELECT id, name FROM folders WHERE library_project_id = ? AND parent_id IS ? AND external_path = ? ORDER BY created_at, id LIMIT 1',
+    [projectId, parentId, rootPath],
+  )
+  if (prior) return { id: prior.id, name: prior.name, mapped: true }
+
+  let name = rootName
+  let suffix = 2
+  for (;;) {
+    const folder = queryOne<Pick<Folder, 'id' | 'external_path'>>(
+      'SELECT id, external_path FROM folders WHERE library_project_id = ? AND parent_id IS ? AND name = ? ORDER BY created_at, id LIMIT 1',
+      [projectId, parentId, name],
+    )
+    if (!folder?.external_path) return { id: folder?.id ?? null, name, mapped: false }
+    name = `${rootName} (${suffix++})`
+  }
+}
+
+export function ensureLibraryImportRoot(projectId: string, parentId: string | null, rootPath: string, rootName: string): string {
+  const root = findLibraryImportRoot(projectId, parentId, rootPath, rootName)
+  if (root.id && root.mapped) return root.id
+  return ensureLibraryFolder(projectId, parentId, root.name, { externalPath: rootPath }).id
+}

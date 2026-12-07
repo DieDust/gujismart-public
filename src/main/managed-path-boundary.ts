@@ -1,6 +1,17 @@
 import { lstatSync, realpathSync } from 'fs'
 import { isAbsolute, relative, resolve, sep } from 'path'
 
+const pendingImportStorage = new Set<string>()
+
+export function reserveImportStorage(docId: string): () => void {
+  pendingImportStorage.add(docId)
+  return () => { pendingImportStorage.delete(docId) }
+}
+
+export function isImportStorageReserved(docId: string): boolean {
+  return pendingImportStorage.has(docId)
+}
+
 export type PathContainment = 'same' | 'descendant' | 'outside'
 export type ManagedDeleteKind = 'document-root' | 'document-asset'
 export type ManagedDeleteRejection =

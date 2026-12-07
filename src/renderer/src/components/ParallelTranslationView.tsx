@@ -1,34 +1,35 @@
-import { Fragment, useMemo, useState, type CSSProperties } from 'react'
-import { Button, Input, Space, Tag, Typography, message } from 'antd'
-import { CheckOutlined, CloseOutlined, EditOutlined, ReloadOutlined } from '@ant-design/icons'
+import { useMemo, useState, type CSSProperties } from 'react'
+import { Button, Input, Select, Space, message } from 'antd'
+import { CloseOutlined, CopyOutlined, EditOutlined, RedoOutlined } from '@ant-design/icons'
+import { getErrorMessage } from '@shared/errors'
 import {
   buildParallelTranslationSegments,
   splitTextForParallelTranslation,
   type ParallelTranslationSegment,
 } from '@shared/parallel-translation'
+import { splitTranslationParagraphs } from '@shared/translation-units'
 import type { TranslationUnitV1 } from '@shared/types'
+import './ParallelTranslationView.css'
 
 export { buildParallelTranslationSegments, splitTextForParallelTranslation }
 export type { ParallelTranslationSegment }
 
-const { Text } = Typography
+type ComparisonLayout = 'columns' | 'alternating' | 'translation'
+const LAYOUT_KEY = 'gujismart.reader.translationLayout.v1'
+
+function preferredLayout(): ComparisonLayout {
+  try {
+    const value = localStorage.getItem(LAYOUT_KEY)
+    if (value === 'alternating' || value === 'translation') return value
+  } catch {
+    // The reader can still use its default layout.
+  }
+  return 'columns'
+}
 
 function getDisplayTranslationForUnit(unit: TranslationUnitV1): string {
-  if (unit.skipped) return unit.sourceText
-  if (unit.status !== 'ready' || unit.stale) return ''
+  if (unit.skipped || unit.status !== 'ready' || unit.stale) return ''
   return unit.translationText
-}
-
-type ParallelTranslationTheme = {
-  page: string
-  text: string
-  muted: string
-  border: string
-}
-
-type ParallelTranslationMetrics = {
-  pageWidth: number
-  pageHeight: number
 }
 
 interface ParallelTranslationViewProps {
@@ -39,255 +40,220 @@ interface ParallelTranslationViewProps {
   loading?: boolean
   skipped?: boolean
   themeName: 'paper' | 'sepia' | 'dark'
-  themeStyle: ParallelTranslationTheme
+  themeStyle: { page: string; text: string; muted: string; border: string }
   fontSize: number
   lineHeight: number
-  pageMetrics?: ParallelTranslationMetrics
+  pageMetrics?: { pageWidth: number; pageHeight: number }
   adaptivePages?: boolean
   activeSegmentId?: string
   onActiveSegmentChange?: (segmentId: string) => void
   onSelectedTextChange?: (text: string) => void
   units?: TranslationUnitV1[]
-  onUpdateUnit?: (unitId: string, translationText: string) => Promise<void> | void
+  onUpdateUnit?: (unitId: string, translationText: string, expectedRevisionId: string | null) => Promise<void> | void
   onRetranslateUnit?: (unitId: string) => Promise<void> | void
+  onResumePage?: () => void
   onClose?: () => void
 }
 
+type Edit = { unitId: string; text: string; revisionId: string | null }
+
 export default function ParallelTranslationView({
-  title,
-  pageLabel,
-  sourceText,
-  translationText = '',
-  loading = false,
-  skipped = false,
-  themeName,
-  themeStyle,
-  fontSize,
-  lineHeight,
-  pageMetrics,
-  adaptivePages = false,
-  activeSegmentId = '',
-  onActiveSegmentChange,
-  onSelectedTextChange,
-  units = [],
-  onUpdateUnit,
-  onRetranslateUnit,
-  onClose,
+  title, pageLabel, sourceText, translationText = '', loading = false, skipped = false,
+  themeName, themeStyle, fontSize, lineHeight, pageMetrics, adaptivePages,
+  activeSegmentId = '', onActiveSegmentChange, onSelectedTextChange, units = [],
+  onUpdateUnit, onRetranslateUnit, onResumePage, onClose,
 }: ParallelTranslationViewProps) {
-  const effectiveTranslationText = skipped ? sourceText : translationText
-  const segments = useMemo(
-    () => units.length > 0
-      ? units.map((unit) => ({
-          id: unit.id,
-          source: unit.sourceText,
-          translation: getDisplayTranslationForUnit(unit),
-        }))
-      : buildParallelTranslationSegments(sourceText, loading ? '' : effectiveTranslationText),
-    [effectiveTranslationText, loading, sourceText, units],
-  )
-  const unitById = useMemo(() => new Map(units.map((unit) => [unit.id, unit])), [units])
-  const [editingUnitId, setEditingUnitId] = useState('')
-  const [editingText, setEditingText] = useState('')
-  const [savingUnitId, setSavingUnitId] = useState('')
+  const [layout, setLayout] = useState(preferredLayout)
+  const [editing, setEditing] = useState<Edit | null>(null)
+  const [saving, setSaving] = useState(false)
   const [retryingUnitId, setRetryingUnitId] = useState('')
-  const isDark = themeName === 'dark'
-  const pageWidth = pageMetrics?.pageWidth || 760
-  const activeBorder = isDark ? 'rgba(255, 210, 132, 0.90)' : 'rgba(180, 105, 28, 0.82)'
-  const normalBackground = themeStyle.page
-  const borderColor = themeStyle.border
+  const legacySegments = useMemo(() => {
+    if (units.length) return []
+    if (translationText && !skipped) return buildParallelTranslationSegments(sourceText, translationText)
+    return splitTranslationParagraphs(sourceText).map((source, index) => ({
+      id: 'paragraph-' + index, source, translation: '',
+    }))
+  }, [skipped, sourceText, translationText, units.length])
+  const rows = units.length ? units.filter((unit) => unit.sourceText).map((unit) => ({
+    id: unit.id, source: unit.sourceText, translation: getDisplayTranslationForUnit(unit), unit,
+  })) : legacySegments.map((row) => ({ ...row, unit: undefined }))
+  const translatable = rows.filter(({ unit, source }) => source.trim() && !skipped && !unit?.skipped)
+  const readyCount = translatable.filter((row) => row.translation.trim()).length
+  const hasPending = translatable.some((row) => !row.translation && !row.unit?.manualOverride)
+  const busy = loading || Boolean(retryingUnitId)
+  const colors = {
+    '--translation-paper': themeStyle.page,
+    '--translation-ink': themeStyle.text,
+    '--translation-muted': themeStyle.muted,
+    '--translation-border': themeStyle.border,
+    '--translation-accent': themeName === 'dark' ? '#edc58d' : '#8b501d',
+    '--translation-font-size': fontSize + 'px',
+    '--translation-leading': lineHeight,
+    '--translation-width': adaptivePages && pageMetrics ? Math.max(680, pageMetrics.pageWidth * 2) + 'px' : '1540px',
+  } as CSSProperties
 
-  const shellStyle: CSSProperties = adaptivePages
-    ? { width: '100%', minHeight: '100%', overflow: 'visible', padding: '14px 18px 18px', display: 'flex', justifyContent: 'center', alignItems: 'flex-start' }
-    : { width: '100%', minHeight: '100%', overflow: 'visible', padding: '14px 18px 18px' }
-  const gridStyle: CSSProperties = adaptivePages
-    ? { display: 'grid', gridTemplateColumns: `${pageWidth}px ${pageWidth}px`, columnGap: 24, justifyContent: 'center', alignItems: 'stretch' }
-    : { display: 'grid', gridTemplateColumns: 'minmax(360px, min(48%, 820px)) minmax(360px, min(48%, 820px))', columnGap: 24, justifyContent: 'center', alignItems: 'stretch' }
-
-  const headerStyle = (): CSSProperties => ({
-    position: 'sticky',
-    top: 0,
-    zIndex: 3,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    minHeight: 48,
-    padding: '13px 26px 10px',
-    background: normalBackground,
-    color: themeStyle.muted,
-    borderTop: `1px solid ${borderColor}`,
-    borderLeft: `1px solid ${borderColor}`,
-    borderRight: `1px solid ${borderColor}`,
-    borderBottom: `1px solid ${borderColor}`,
-    borderTopLeftRadius: 6,
-    borderTopRightRadius: 6,
-    boxShadow: 'none',
-  })
-
-  const cellStyle = (segmentId: string, isLast: boolean): CSSProperties => {
-    const active = activeSegmentId === segmentId
-    return {
-      minHeight: 44,
-      padding: '8px 28px',
-      background: normalBackground,
-      color: themeStyle.text,
-      borderLeft: `1px solid ${active ? activeBorder : borderColor}`,
-      borderRight: `1px solid ${active ? activeBorder : borderColor}`,
-      borderBottom: `1px solid ${borderColor}`,
-      fontFamily: "'Noto Serif SC', 'Source Han Serif SC', SimSun, serif",
-      fontSize,
-      lineHeight,
-      whiteSpace: 'pre-wrap',
-      overflowWrap: 'break-word',
-      textAlign: 'justify',
-      outline: 'none',
-      borderBottomLeftRadius: isLast ? 6 : 0,
-      borderBottomRightRadius: isLast ? 6 : 0,
-      boxShadow: active
-        ? `inset 4px 0 0 ${activeBorder}, inset 0 0 0 1px ${isDark ? 'rgba(255,210,132,0.44)' : 'rgba(180,105,28,0.38)'}`
-        : undefined,
-      cursor: 'text',
-    }
+  function activate(id: string): void {
+    onActiveSegmentChange?.(id)
+    onSelectedTextChange?.(window.getSelection()?.toString().trim() || '')
   }
 
-  const activateSegment = (segmentId: string) => {
-    onActiveSegmentChange?.(segmentId)
-    const selected = window.getSelection()?.toString()?.trim() || ''
-    if (selected) onSelectedTextChange?.(selected)
-  }
-
-  const saveUnit = async (unitId: string) => {
-    if (!onUpdateUnit) return
-    setSavingUnitId(unitId)
+  async function saveUnit(): Promise<void> {
+    if (!editing || !onUpdateUnit || !editing.text.trim()) return
+    setSaving(true)
     try {
-      await onUpdateUnit(unitId, editingText)
-      setEditingUnitId('')
-      message.success('译文已保存')
+      await onUpdateUnit(editing.unitId, editing.text, editing.revisionId)
+      setEditing(null)
+      message.success('已保存本段译文')
     } catch (error) {
-      console.error(error)
-      message.error('保存译文失败')
+      message.error(getErrorMessage(error, '保存译文失败'))
     } finally {
-      setSavingUnitId('')
+      setSaving(false)
     }
   }
 
-  const retryUnit = async (unitId: string) => {
+  async function retryUnit(id: string): Promise<void> {
     if (!onRetranslateUnit) return
-    setRetryingUnitId(unitId)
+    setRetryingUnitId(id)
     try {
-      await onRetranslateUnit(unitId)
+      await onRetranslateUnit(id)
     } catch (error) {
-      console.error(error)
-      message.error('重译失败')
+      message.error(getErrorMessage(error, '重译失败'))
     } finally {
       setRetryingUnitId('')
     }
   }
 
+  async function copyComparison(): Promise<void> {
+    const text = rows.filter((row) => row.translation).map((row) => row.source + '\n' + row.translation).join('\n\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      message.success('已复制有译文的段落及其原文')
+    } catch {
+      message.error('无法复制原译对照')
+    }
+  }
+
   return (
-    <div style={shellStyle} data-reader-translation-compare="true">
-      <div style={gridStyle}>
-        <div style={headerStyle()}>
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+    <section
+      className="translation-comparison"
+      aria-label="原译对照"
+      data-reader-translation-compare="true"
+      data-translation-layout={layout}
+      style={colors}
+    >
+      <div className="translation-comparison__toolbar">
+        <div className="translation-comparison__context">
+          {title ? <span className="translation-comparison__title" title={title}>{title}</span> : null}
           <span>{pageLabel}</span>
-        </div>
-        <div style={headerStyle()}>
-          <span>{skipped ? '原文对照' : '译文'}</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            {loading ? <Text style={{ color: themeStyle.muted, fontSize: 12 }}>正在翻译...</Text> : null}
-            {onClose ? <Button className="reader-translation-close" aria-label="关闭翻译" title="关闭翻译" size="small" type="text" icon={<CloseOutlined />} onClick={onClose} /> : null}
+          <span role="status">
+            {translatable.length ? '已译 ' + readyCount + ' / ' + translatable.length + ' 段' : skipped ? '本页无需翻译' : ''}
+            {loading ? ' · 翻译中' : ''}
           </span>
         </div>
-        {segments.map((segment, index) => {
-          const isLast = index === segments.length - 1
-          const unit = unitById.get(segment.id)
-          const translation = loading
-            ? index === 0 ? '正在翻译...' : ''
-            : segment.translation
+        <Space wrap size={6}>
+          <Select
+            aria-label="原译布局"
+            size="small"
+            value={layout}
+            options={[
+              { value: 'columns', label: '左右并排' },
+              { value: 'alternating', label: '上下对照' },
+              { value: 'translation', label: '仅译文' },
+            ]}
+            onChange={(value) => {
+              setLayout(value)
+              try { localStorage.setItem(LAYOUT_KEY, value) } catch { /* Preference is kept for this view. */ }
+            }}
+          />
+          {onResumePage && hasPending && !busy ? (
+            <Button size="small" type="primary" onClick={onResumePage}>
+              {readyCount > 0 ? '继续翻译' : '翻译本页'}
+            </Button>
+          ) : null}
+          <Button size="small" type="text" icon={<CopyOutlined />} disabled={!readyCount} onClick={() => void copyComparison()}>
+            复制对照
+          </Button>
+          {onClose ? <Button aria-label="关闭翻译" title="关闭翻译" size="small" type="text" icon={<CloseOutlined />} onClick={onClose} /> : null}
+        </Space>
+      </div>
+
+      <div className="translation-comparison__body">
+        <div className="translation-comparison__columns" aria-hidden="true">
+          <span>原文</span><span>译文</span>
+        </div>
+        {rows.map(({ id, source, translation, unit }) => {
+          const editingThisUnit = editing?.unitId === id
+          const status = unit?.stale
+            ? '原文已变化'
+            : unit?.status === 'error'
+              ? '翻译失败'
+              : unit?.manualOverride
+                ? '人工译文'
+                  : unit?.quality.glossaryCheckPending === true ? '术语待核对' : ''
           return (
-            <Fragment key={segment.id}>
-              <div
-                key={`${segment.id}-source`}
-                data-parallel-segment-id={segment.id}
-                data-parallel-side="source"
-                data-active={activeSegmentId === segment.id ? 'true' : undefined}
-                onMouseUp={() => activateSegment(segment.id)}
-                onClick={() => onActiveSegmentChange?.(segment.id)}
-                style={cellStyle(segment.id, isLast)}
-              >
-                {segment.source || <Text style={{ color: themeStyle.muted }}>本段暂无原文</Text>}
+            <article key={id} className="translation-comparison__pair" data-active={activeSegmentId === id || undefined}>
+              <div className="translation-comparison__cell" data-parallel-segment-id={id} data-parallel-side="source" onMouseUp={() => activate(id)}>
+                <div className="translation-comparison__side-label">原文</div>
+                <div className="translation-comparison__text" dir="auto">{source}</div>
               </div>
-              <div
-                key={`${segment.id}-translation`}
-                data-parallel-segment-id={segment.id}
-                data-parallel-side="translation"
-                data-active={activeSegmentId === segment.id ? 'true' : undefined}
-                onMouseUp={() => activateSegment(segment.id)}
-                onClick={() => onActiveSegmentChange?.(segment.id)}
-                style={cellStyle(segment.id, isLast)}
-              >
-                {editingUnitId === segment.id ? (
+              <div className="translation-comparison__cell" data-parallel-segment-id={id} data-parallel-side="translation" onMouseUp={() => activate(id)}>
+                <div className="translation-comparison__side-label">译文</div>
+                {editing && editingThisUnit ? (
                   <Space direction="vertical" size={8} style={{ width: '100%' }}>
                     <Input.TextArea
+                      aria-label="本段译文"
+                      autoFocus
                       autoSize={{ minRows: 3, maxRows: 12 }}
-                      value={editingText}
-                      onChange={(event) => setEditingText(event.target.value)}
+                      value={editing.text}
+                      onChange={(event) => setEditing({ ...editing, text: event.target.value })}
                     />
-                    <Space size={6}>
-                      <Button
-                        size="small"
-                        type="primary"
-                        icon={<CheckOutlined />}
-                        loading={savingUnitId === segment.id}
-                        onClick={() => void saveUnit(segment.id)}
-                      >
-                        保存
-                      </Button>
-                      <Button size="small" onClick={() => setEditingUnitId('')}>取消</Button>
+                    <Space>
+                      <Button size="small" type="primary" loading={saving} disabled={!editing.text.trim()} onClick={() => void saveUnit()}>保存译文</Button>
+                      <Button size="small" disabled={saving} onClick={() => setEditing(null)}>取消</Button>
                     </Space>
                   </Space>
                 ) : (
                   <>
-                    {unit ? (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, minHeight: 24 }}>
-                        {unit.manualOverride ? <Tag color="gold">人工译文</Tag> : null}
-                        {unit.stale ? <Tag color="warning">原文已变化</Tag> : null}
-                        {unit.status === 'error' ? <Tag color="error">翻译失败</Tag> : null}
-                        <span style={{ flex: 1 }} />
-                        {onRetranslateUnit && !unit.skipped ? (
-                          <Button
-                            type="text"
-                            size="small"
-                            title="按当前模式重译此块"
-                            icon={<ReloadOutlined />}
-                            loading={retryingUnitId === segment.id}
-                            onClick={() => void retryUnit(segment.id)}
-                          />
-                        ) : null}
-                        {onUpdateUnit && !unit.skipped ? (
-                          <Button
-                            type="text"
-                            size="small"
-                            title="编辑译文"
-                            icon={<EditOutlined />}
-                            onClick={() => {
-                              setEditingUnitId(segment.id)
-                              setEditingText(translation || '')
-                            }}
-                          />
-                        ) : null}
+                    {translation ? (
+                      <div className="translation-comparison__text" dir="auto">{translation}</div>
+                    ) : skipped || unit?.skipped ? (
+                      <div className="translation-comparison__muted">保留原文</div>
+                    ) : unit?.stale && unit.translationText ? (
+                      <details className="translation-comparison__previous">
+                        <summary>查看上一版译文</summary>
+                        <div className="translation-comparison__text" dir="auto">{unit.translationText}</div>
+                      </details>
+                    ) : (
+                      <div className="translation-comparison__muted">
+                        {retryingUnitId === id ? '重译中' : loading && unit?.status !== 'error' ? '正在翻译' : '待翻译'}
+                      </div>
+                    )}
+                    {unit && !unit.skipped ? (
+                      <div className="translation-comparison__actions">
+                        {status ? <span className="translation-comparison__muted">{status}</span> : null}
+                        <Space size={4}>
+                          {onUpdateUnit ? (
+                            <Button size="small" type="text" icon={<EditOutlined />} aria-label="编辑本段译文"
+                              onClick={() => setEditing({ unitId: id, text: unit.translationText, revisionId: unit.currentRevisionId || null })}>
+                              编辑
+                            </Button>
+                          ) : null}
+                          {onRetranslateUnit && !unit.manualOverride ? (
+                            <Button size="small" type="text" icon={<RedoOutlined />} aria-label="重译本段"
+                              disabled={busy && retryingUnitId !== id} loading={retryingUnitId === id} onClick={() => void retryUnit(id)}>
+                              重译
+                            </Button>
+                          ) : null}
+                        </Space>
                       </div>
                     ) : null}
-                    {translation
-                      ? translation
-                      : <Text style={{ color: themeStyle.muted }}>{loading ? '翻译中...' : '待翻译'}</Text>}
                   </>
                 )}
               </div>
-            </Fragment>
+            </article>
           )
         })}
       </div>
-    </div>
+    </section>
   )
 }

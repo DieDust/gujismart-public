@@ -214,7 +214,8 @@ interface EbookReaderProps {
   onContextTextChange?: (text: string) => void
   onTranslateCurrentPage?: (payload: ReaderTranslationPayload, options?: ReaderTranslationOptions) => void
   onTranslationModeChange?: (mode: TranslationMode) => void
-  onUpdateTranslationUnit?: (pageId: string, unitId: string, translationText: string) => Promise<void> | void
+  onUpdateTranslationUnit?: (pageId: string, unitId: string, translationText: string, expectedRevisionId: string | null) => Promise<void> | void
+  onOpenBookGlossary?: () => void
   onRetranslateTranslationUnit?: (payload: ReaderTranslationPayload, unitId: string) => Promise<void> | void
   onTranslationGlossaryProjectChange?: (projectId: string) => void
   onAddSelectedTerm?: () => void
@@ -287,6 +288,16 @@ function normalizeHref(value: string): string {
 
 function stripHash(value: string): string {
   return normalizeHref(value).split('#')[0]
+}
+
+function findEpubTranslationSection(pages: TextPage[], href: string): number {
+  const path = stripHash(href)
+  if (!path) return -1
+  const exact = pages.findIndex((page) => stripHash(page.href || '') === path)
+  if (exact >= 0) return exact
+  const similar = pages.map((page, index) => ({ path: stripHash(page.href || ''), index }))
+    .filter((item) => item.path && (item.path.endsWith('/' + path) || path.endsWith('/' + item.path)))
+  return similar.length === 1 ? similar[0].index : -1
 }
 
 function getHash(value: string): string {
@@ -443,7 +454,7 @@ function getInitialEpubTarget(pages: EbookPage[], currentPageIndex: number): str
 function buildTextPageSource(page: EbookPage): string {
   const parsed = parseMaybeJson(page?.ocr_result, {})
   const sourceType = String(readRecordValue(parsed, 'source_type') || '')
-  const rawText = String(page?.ocr_text || page?.proofed_text || '').trim()
+  const rawText = String(page?.canonical_content?.text || page?.proofed_text || page?.ocr_text || '').trim()
   if (rawText && (sourceType === 'ebook_section' || sourceType === 'ebook_text')) {
     return rawText
   }
@@ -1455,6 +1466,7 @@ export default function EbookReader({
   onTranslateCurrentPage,
   onTranslationModeChange,
   onUpdateTranslationUnit,
+  onOpenBookGlossary,
   onRetranslateTranslationUnit,
   onTranslationGlossaryProjectChange,
   onAddSelectedTerm,
@@ -1497,6 +1509,8 @@ export default function EbookReader({
   const [searchCursor, setSearchCursor] = useState(-1)
   const [searchNavigationEpoch, setSearchNavigationEpoch] = useState(0)
   const [translationOpen, setTranslationOpen] = useState(false)
+  const epubTranslationStart = useRef(-1)
+  const automaticTranslation = useRef<{ pageId: string; text: string; queued: Set<string> } | null>(null)
   const [activeParallelSegmentId, setActiveParallelSegmentId] = useState('')
   const [readerSelection, setReaderSelection] = useState<ReaderSelectionState | null>(null)
   const [readerNoteMenu, setReaderNoteMenu] = useState<ReaderNoteMenuState | null>(null)
@@ -2130,6 +2144,19 @@ export default function EbookReader({
     onPageIndexChange(bounded)
   }
 
+  const toggleTranslationComparison = (open: boolean) => {
+    if (isEpub && open) {
+      const section = findEpubTranslationSection(textPages, activeHref)
+      epubTranslationStart.current = section >= 0 ? section : textPageIndex
+      if (section >= 0) jumpTextPage(section)
+    } else if (isEpub && textPage?.href && epubTranslationStart.current !== textPageIndex) {
+      if (renditionRef.current && bookRef.current) {
+        void displayEpubTarget(renditionRef.current, bookRef.current, textPage.href)
+      }
+    }
+    setTranslationOpen(open)
+  }
+
   const clearReaderSearchStateForNotes = () => {
     setLocalSearch('')
     setSearchCursor(-1)
@@ -2154,6 +2181,7 @@ export default function EbookReader({
     if (isEpub) {
       const href = locator.href
       if (href && renditionRef.current && bookRef.current) {
+        setTranslationOpen(false)
         void displayEpubTarget(renditionRef.current, bookRef.current, href)
         return true
       }
@@ -2224,6 +2252,15 @@ export default function EbookReader({
   }
 
   const jumpToc = (item: TocNode) => {
+    if (isEpub && translationOpen) {
+      const index = findEpubTranslationSection(textPages, item.href)
+      if (index >= 0) {
+        jumpTextPage(index)
+        setEpubActiveTocId(item.id)
+        return
+      }
+      setTranslationOpen(false)
+    }
     if (isEpub) {
       const rendition = renditionRef.current
       const book = bookRef.current
@@ -2243,7 +2280,7 @@ export default function EbookReader({
   }
 
   const goPrevious = () => {
-    if (isEpub) {
+    if (isEpub && !translationOpen) {
       void renditionRef.current?.prev?.()
       return
     }
@@ -2251,7 +2288,7 @@ export default function EbookReader({
   }
 
   const goNext = () => {
-    if (isEpub) {
+    if (isEpub && !translationOpen) {
       void renditionRef.current?.next?.()
       return
     }
@@ -2502,6 +2539,7 @@ export default function EbookReader({
       const current = searchCursor >= 0 ? searchCursor : direction > 0 ? -1 : 0
       const next = (current + direction + epubSearchHits.length) % epubSearchHits.length
       const hit = epubSearchHits[next]
+      setTranslationOpen(false)
       setSearchCursor(next)
       setSearchNavigationEpoch((value) => value + 1)
       void renditionRef.current?.display?.(hit.cfi)
@@ -2542,6 +2580,7 @@ export default function EbookReader({
     if (isEpub) {
       const hit = epubSearchHits[index]
       if (!hit) return
+      setTranslationOpen(false)
       setSearchCursor(index)
       setSearchNavigationEpoch((value) => value + 1)
       void renditionRef.current?.display?.(hit.cfi)
@@ -2568,7 +2607,7 @@ export default function EbookReader({
     focusReaderNote(note)
   }
 
-  const currentText = isEpub ? '' : (textPage?.text || '')
+  const currentText = textPage?.text || ''
   const activeTranslationText = textPage ? pageTranslations[textPage.id] : ''
   const activeTranslationLoading = textPage ? !!translatingPageIds[textPage.id] : false
   const activeTranslationSkipped = textPage ? !!skippedTranslationPageIds[textPage.id] : false
@@ -2607,51 +2646,51 @@ export default function EbookReader({
       </div>
     </div>
   )
-  const pageStep = translationOpen && !isEpub ? 1 : viewMode === 'spread' ? 2 : 1
-  const queuedTranslationPages = useMemo(() => {
-    if (isEpub || !translationOpen) return []
-    return [textPageIndex, textPageIndex + 1, textPageIndex + 2]
-      .map((index) => textPages[index])
-      .filter((page) => page?.id && page.text)
-  }, [isEpub, textPageIndex, textPages, translationOpen])
-  const pageTitle = isEpub
+  const pageStep = translationOpen ? 1 : viewMode === 'spread' ? 2 : 1
+  const pageTitle = isEpub && !translationOpen
     ? String(location?.start?.href || readRecordValue(readRecordValue(metadata, 'ebook_manifest'), 'title') || document?.title || 'EPUB')
     : textPage?.title || document?.title || '文本'
-  const pageLabel = isEpub
+  const pageLabel = isEpub && !translationOpen
     ? location?.start?.displayed
       ? `${location.start.displayed.page || 1}/${location.start.displayed.total || 1}`
       : 'EPUB'
     : `${textPageIndex + 1}/${textPages.length || 1}`
 
   useEffect(() => {
-    if (isEpub || !translationOpen || !queuedTranslationPages.length) return
-    queuedTranslationPages.forEach((page, index) => {
-      if (pageTranslations[page.id] || skippedTranslationPageIds[page.id]) return
-      onTranslateCurrentPage?.(
-        {
-          pageId: page.id,
-          readerPageKey: page.id,
-          cachePageId: page.id,
-          pageNum: page.sourcePageNum,
-          text: page.text,
-        },
-        { priority: index === 0 ? 'current' : 'prefetch' },
-      )
-    })
-  }, [isEpub, onTranslateCurrentPage, pageTranslations, queuedTranslationPages, skippedTranslationPageIds, translationOpen])
+    if (!translationOpen) {
+      automaticTranslation.current = null
+      return
+    }
+    if (!textPage?.id || !textPage.text || !onTranslateCurrentPage) return
+    const previous = automaticTranslation.current
+    const samePage = previous?.pageId === textPage.id && previous.text === textPage.text
+    const queued = samePage ? previous.queued : new Set<string>()
+    if (!samePage) {
+      automaticTranslation.current = { pageId: textPage.id, text: textPage.text, queued }
+      onTranslateCurrentPage({ pageId: textPage.id, pageNum: textPage.sourcePageNum, text: textPage.text },
+        { priority: 'current', missingOnly: true })
+    }
+    for (const page of textPages.slice(textPageIndex + 1, textPageIndex + 3)) {
+      if (!page.text || queued.has(page.id)) continue
+      queued.add(page.id)
+      onTranslateCurrentPage({ pageId: page.id, pageNum: page.sourcePageNum, text: page.text },
+        { priority: 'prefetch', missingOnly: true })
+    }
+  }, [onTranslateCurrentPage, textPage, textPageIndex, textPages, translationOpen])
 
   useEffect(() => {
     if (!bookTranslationRequest) return
     if (handledBookTranslationRequestRef.current === bookTranslationRequest) return
     handledBookTranslationRequestRef.current = bookTranslationRequest
-    if (isEpub) {
-      message.info('当前 EPUB 原生渲染暂不支持整书对照翻译，请使用导入后的文本阅读器页面')
-      return
-    }
     const bookPages = textPages.filter((page) => page?.id && page.text)
     if (!bookPages.length) {
       message.info('当前阅读器没有可翻译文本')
       return
+    }
+    if (isEpub) {
+      const section = findEpubTranslationSection(textPages, activeHref)
+      epubTranslationStart.current = section >= 0 ? section : textPageIndex
+      if (section >= 0) setTextPageIndex(section)
     }
     setTranslationOpen(true)
     bookPages.forEach((page) => {
@@ -2667,7 +2706,7 @@ export default function EbookReader({
       )
     })
     message.success(`已按阅读器页面加入整书翻译队列：${bookPages.length} 页`)
-  }, [bookTranslationRequest, isEpub, onTranslateCurrentPage, textPages])
+  }, [activeHref, bookTranslationRequest, isEpub, onTranslateCurrentPage, textPageIndex, textPages])
 
   const renderTocItems = (items: TocNode[]) => items.map((item) => {
     const active = item.id === activeTocId || (!isEpub && normalizeHref(item.href) === normalizeHref(textPage?.href || ''))
@@ -2940,7 +2979,7 @@ export default function EbookReader({
             onActiveSegmentChange={setActiveParallelSegmentId}
             onSelectedTextChange={onSelectedTextChange}
             onUpdateUnit={onUpdateTranslationUnit && textPage
-              ? (unitId, translationText) => onUpdateTranslationUnit(textPage.id, unitId, translationText)
+              ? (unitId, translationText, revisionId) => onUpdateTranslationUnit(textPage.id, unitId, translationText, revisionId)
               : undefined}
             onRetranslateUnit={onRetranslateTranslationUnit && textPage
               ? (unitId) => onRetranslateTranslationUnit({
@@ -2951,7 +2990,11 @@ export default function EbookReader({
                   text: currentText,
                 }, unitId)
               : undefined}
-            onClose={() => setTranslationOpen(false)}
+            onResumePage={onTranslateCurrentPage && textPage
+              ? () => onTranslateCurrentPage({ pageId: textPage.id, pageNum: textPage.sourcePageNum, text: currentText },
+                  { priority: 'current', missingOnly: true })
+              : undefined}
+            onClose={() => toggleTranslationComparison(false)}
           />
         ) : (
           <div style={{
@@ -3122,27 +3165,14 @@ export default function EbookReader({
             data-reader-translation-toggle="true"
             size="small"
             checked={translationOpen}
-            disabled={isEpub || !textPage || !currentText}
+            disabled={!textPage || !currentText}
             loading={activeTranslationLoading}
-            onChange={(checked) => {
-              setTranslationOpen(checked)
-              if (checked && textPage && currentText) {
-                onTranslateCurrentPage?.(
-                  {
-                    pageId: textPage.id,
-                    readerPageKey: textPage.id,
-                    cachePageId: textPage.id,
-                    pageNum: textPage.sourcePageNum,
-                    text: currentText,
-                  },
-                  { priority: 'current' },
-                )
-              }
-            }}
+            onChange={toggleTranslationComparison}
           />
-          <span style={{ color: translationOpen ? '#d6a85f' : 'var(--gs-text-secondary)', fontSize: 12 }}>翻译模式</span>
+          <span style={{ color: translationOpen ? '#d6a85f' : 'var(--gs-text-secondary)', fontSize: 12 }}>原译对照</span>
           {translationOpen ? (
             <>
+              {onOpenBookGlossary ? <Button size="small" onClick={onOpenBookGlossary}>本书术语</Button> : null}
               <Segmented
                 size="small"
                 value={translationMode}
@@ -3237,8 +3267,9 @@ export default function EbookReader({
           ) : null}
           {isEpub ? (
             <>
-              <div ref={containerRef} style={{ position: 'absolute', inset: 18, background: themed.page, border: `1px solid ${themed.border}`, borderRadius: 6, boxShadow: '0 16px 40px rgba(0,0,0,0.35)', overflow: 'hidden' }} />
-              {!document?.file_path && !loading ? <Empty image={<FileTextOutlined style={{ fontSize: 48, opacity: 0.2 }} />} description="未找到 EPUB 原始文件" style={{ marginTop: '20%' }} /> : null}
+              <div ref={containerRef} aria-hidden={translationOpen || undefined} style={{ position: 'absolute', inset: 18, visibility: translationOpen ? 'hidden' : 'visible', background: themed.page, border: `1px solid ${themed.border}`, borderRadius: 6, boxShadow: '0 16px 40px rgba(0,0,0,0.35)', overflow: 'hidden' }} />
+              {translationOpen && textPage ? renderTextPages() : null}
+              {!translationOpen && !document?.file_path && !loading ? <Empty image={<FileTextOutlined style={{ fontSize: 48, opacity: 0.2 }} />} description="未找到 EPUB 原始文件" style={{ marginTop: '20%' }} /> : null}
             </>
           ) : (
             textPages.length ? renderTextPages() : <Empty image={<FileTextOutlined style={{ fontSize: 48, opacity: 0.2 }} />} description="未找到可阅读文本" style={{ marginTop: '20%' }} />

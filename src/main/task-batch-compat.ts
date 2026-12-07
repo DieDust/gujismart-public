@@ -1,6 +1,6 @@
 import { nanoid } from 'nanoid'
-import type { TaskClaim } from '../shared/types'
-import { queryAll, queryOne, run, scheduleDatabaseSave, transaction } from './database'
+import type { BatchOcrOptions, TaskClaim } from '../shared/types'
+import { queryAll, queryOne, run, scheduleDatabaseSave, transaction, transactionAsync } from './database'
 import {
   appendTaskItems,
   bridgeLegacyBatchQueue,
@@ -8,6 +8,7 @@ import {
   completeTaskItem,
   createTaskJob,
   failTaskItem,
+  heartbeatTaskLease,
   cancelTaskJob,
   pauseTaskJob,
   releaseTaskItemLease,
@@ -16,8 +17,52 @@ import {
 } from './task-scheduler'
 
 const DEFAULT_LEASE_MS = 10 * 60 * 1000
+const MAX_HEARTBEAT_INTERVAL_MS = 20_000
 const APPEND_BATCH_SIZE = 200
-const activeClaims = new Map<string, TaskClaim>()
+interface ActiveBatchClaim {
+  claim: TaskClaim
+  timer?: ReturnType<typeof setTimeout>
+  onLeaseLost?: () => void
+}
+
+const activeClaims = new Map<string, ActiveBatchClaim>()
+
+function clearActiveClaim(legacyItemId: string): void {
+  const timer = activeClaims.get(legacyItemId)?.timer
+  if (timer) clearTimeout(timer)
+  activeClaims.delete(legacyItemId)
+}
+
+function scheduleClaimHeartbeat(legacyItemId: string, active: ActiveBatchClaim, leaseMs: number): void {
+  const interval = Math.min(MAX_HEARTBEAT_INTERVAL_MS, Math.floor(leaseMs / 3))
+  const delay = Math.min(interval, Math.max(0, active.claim.leaseExpiresAt - Date.now()))
+  active.timer = setTimeout(async () => {
+    if (activeClaims.get(legacyItemId) !== active) return
+    try {
+      await transactionAsync(() => {
+        if (activeClaims.get(legacyItemId) !== active) return
+        active.claim.leaseExpiresAt = heartbeatTaskLease({
+          itemId: active.claim.itemId,
+          leaseToken: active.claim.leaseToken,
+          leaseMs,
+        })
+      }, { maxWaitMs: interval, activity: false })
+    } catch (error) {
+      if (activeClaims.get(legacyItemId) !== active) return
+      if (isLeaseConflict(error) || Date.now() >= active.claim.leaseExpiresAt) {
+        clearActiveClaim(legacyItemId)
+        active.onLeaseLost?.()
+        return
+      }
+    }
+    if (activeClaims.get(legacyItemId) === active) scheduleClaimHeartbeat(legacyItemId, active, leaseMs)
+  }, delay)
+  active.timer.unref()
+}
+
+function isLeaseConflict(error: unknown): boolean {
+  return error instanceof Error && ['task_item_not_found', 'task_lease_conflict', 'legacy_batch_lease_missing'].includes(error.message)
+}
 
 export interface LegacyBatchTaskItemRef {
   legacyItemId: string
@@ -63,7 +108,7 @@ function resolveTaskItemId(legacyItemId: string): string {
 export function createLegacyBatchTask(
   docIds: string[],
   batchSizeValue = 5,
-  options?: { batchId?: string; nowMs?: number },
+  options?: { batchId?: string; nowMs?: number; ocrOptions?: Pick<BatchOcrOptions, 'engine' | 'visionProfileId'> },
 ): LegacyBatchTaskResult {
   const uniqueDocIds = [...new Set((docIds || []).map((docId) => String(docId || '').trim()).filter(Boolean))]
   const batchSize = safeBatchSize(batchSizeValue)
@@ -73,7 +118,7 @@ export function createLegacyBatchTask(
   const job = createTaskJob({
     kind: 'ocr.batch',
     idempotencyKey: `legacy:batch_queue:${batchId}`,
-    settingsSnapshot: { batchSize, legacyBatchId: batchId },
+    settingsSnapshot: { batchSize, legacyBatchId: batchId, ...options?.ocrOptions },
     nowMs,
   })
 
@@ -130,85 +175,113 @@ export function createLegacyBatchTask(
 export function startLegacyBatchItem(
   legacyItemId: string,
   workerId: string,
-  options?: { leaseMs?: number; nowMs?: number },
+  options?: { leaseMs?: number; nowMs?: number; onLeaseLost?: () => void; recoverInterrupted?: boolean },
 ): TaskClaim {
+  if (hasActiveLegacyBatchClaim(legacyItemId, options?.nowMs)) throw new Error('task_item_not_claimable')
   const itemId = resolveTaskItemId(legacyItemId)
-  const claim = claimTaskItem({
-    itemId,
-    workerId,
-    leaseMs: options?.leaseMs || DEFAULT_LEASE_MS,
-    nowMs: options?.nowMs,
-  })
-  try {
+  const nowMs = options?.nowMs ?? Date.now()
+  const leaseMs = options?.leaseMs ?? DEFAULT_LEASE_MS
+  function claimAndMarkProcessing(): TaskClaim {
+    if (options?.recoverInterrupted) {
+      // The desktop runtime holds a single instance lock. A persisted lease
+      // without a local owner can be recovered immediately after restart.
+      const previous = queryOne<{ lease_token: string }>(
+        "SELECT lease_token FROM task_items WHERE id = ? AND status = 'running' AND lease_expires_at >= ?",
+        [itemId, nowMs],
+      )
+      if (previous?.lease_token) releaseTaskItemLease({ itemId, leaseToken: previous.lease_token, nowMs })
+    }
+    const claim = claimTaskItem({ itemId, workerId, leaseMs, nowMs })
     run(
       `UPDATE batch_queue SET status = 'processing', progress = 0, error_message = NULL,
        started_at = COALESCE(started_at, ?), completed_at = NULL WHERE id = ?`,
-      [new Date(options?.nowMs ?? Date.now()).toISOString(), legacyItemId],
+      [new Date(nowMs).toISOString(), legacyItemId],
     )
+    return claim
+  }
+  let claim!: TaskClaim
+  transaction(() => { claim = claimAndMarkProcessing() })
+  const active: ActiveBatchClaim = { claim, onLeaseLost: options?.onLeaseLost }
+  activeClaims.set(legacyItemId, active)
+  if (active.onLeaseLost) scheduleClaimHeartbeat(legacyItemId, active, leaseMs)
+  scheduleDatabaseSave()
+  return claim
+}
+
+function activeClaim(legacyItemId: string, leaseToken?: string): TaskClaim {
+  const active = activeClaims.get(legacyItemId)
+  if (!active || ((active.onLeaseLost || leaseToken) && active.claim.leaseToken !== leaseToken)) {
+    throw new Error('legacy_batch_lease_missing')
+  }
+  return active.claim
+}
+
+function finishLegacyBatchClaim(legacyItemId: string, leaseToken: string | undefined, finish: (claim: TaskClaim) => void): void {
+  const claim = activeClaim(legacyItemId, leaseToken)
+  try {
+    transaction(() => finish(claim))
   } catch (error) {
-    releaseTaskItemLease({ itemId, leaseToken: claim.leaseToken, nowMs: options?.nowMs })
+    if (isLeaseConflict(error)) clearActiveClaim(legacyItemId)
     throw error
   }
-  activeClaims.set(legacyItemId, claim)
+  clearActiveClaim(legacyItemId)
   scheduleDatabaseSave()
-  return claim
 }
 
-function activeClaim(legacyItemId: string): TaskClaim {
-  const claim = activeClaims.get(legacyItemId)
-  if (!claim) throw new Error('legacy_batch_lease_missing')
-  return claim
-}
-
-export function completeLegacyBatchItem(legacyItemId: string, options?: { message?: string; nowMs?: number }): void {
-  const claim = activeClaim(legacyItemId)
-  completeTaskItem({ itemId: claim.itemId, leaseToken: claim.leaseToken, completionKind: options?.message ? 'partial' : 'full', nowMs: options?.nowMs })
-  activeClaims.delete(legacyItemId)
-  run(
-    "UPDATE batch_queue SET status = 'completed', progress = 100, error_message = ?, completed_at = ? WHERE id = ?",
-    [options?.message?.slice(0, 1000) || null, new Date(options?.nowMs ?? Date.now()).toISOString(), legacyItemId],
-  )
-  scheduleDatabaseSave()
+export function completeLegacyBatchItem(legacyItemId: string, options?: { message?: string; nowMs?: number; leaseToken?: string }): void {
+  finishLegacyBatchClaim(legacyItemId, options?.leaseToken, (claim) => {
+    completeTaskItem({ itemId: claim.itemId, leaseToken: claim.leaseToken, completionKind: options?.message ? 'partial' : 'full', nowMs: options?.nowMs })
+    run(
+      "UPDATE batch_queue SET status = 'completed', progress = 100, error_message = ?, completed_at = ? WHERE id = ?",
+      [options?.message?.slice(0, 1000) || null, new Date(options?.nowMs ?? Date.now()).toISOString(), legacyItemId],
+    )
+  })
 }
 
 export function failLegacyBatchItem(
   legacyItemId: string,
-  options: { errorMessage: string; recoverable?: boolean; nowMs?: number },
+  options: { errorMessage: string; recoverable?: boolean; nowMs?: number; leaseToken?: string },
 ): void {
-  const claim = activeClaim(legacyItemId)
-  failTaskItem({
-    itemId: claim.itemId,
-    leaseToken: claim.leaseToken,
-    error: {
-      code: 'ocr_batch_item_error',
-      message: options.errorMessage,
-      recoverable: options.recoverable !== false,
-      recoveryAction: options.recoverable === false ? undefined : 'retry_task',
-    },
-    nowMs: options.nowMs,
+  finishLegacyBatchClaim(legacyItemId, options.leaseToken, (claim) => {
+    failTaskItem({
+      itemId: claim.itemId,
+      leaseToken: claim.leaseToken,
+      error: {
+        code: 'ocr_batch_item_error',
+        message: options.errorMessage,
+        recoverable: options.recoverable !== false,
+        recoveryAction: options.recoverable === false ? undefined : 'retry_task',
+      },
+      nowMs: options.nowMs,
+    })
+    run(
+      "UPDATE batch_queue SET status = 'failed', progress = 100, error_message = ?, completed_at = ? WHERE id = ?",
+      [options.errorMessage.slice(0, 1000), new Date(options.nowMs ?? Date.now()).toISOString(), legacyItemId],
+    )
   })
-  activeClaims.delete(legacyItemId)
-  run(
-    "UPDATE batch_queue SET status = 'failed', progress = 100, error_message = ?, completed_at = ? WHERE id = ?",
-    [options.errorMessage.slice(0, 1000), new Date(options.nowMs ?? Date.now()).toISOString(), legacyItemId],
-  )
-  scheduleDatabaseSave()
 }
 
-export function releaseLegacyBatchItem(legacyItemId: string, options?: { nowMs?: number }): void {
-  const claim = activeClaim(legacyItemId)
-  releaseTaskItemLease({ itemId: claim.itemId, leaseToken: claim.leaseToken, nowMs: options?.nowMs })
-  activeClaims.delete(legacyItemId)
-  run(
-    `UPDATE batch_queue SET status = 'pending', progress = 0, error_message = NULL,
-     started_at = NULL, completed_at = NULL WHERE id = ?`,
-    [legacyItemId],
-  )
-  scheduleDatabaseSave()
+export function releaseLegacyBatchItem(legacyItemId: string, options?: { nowMs?: number; leaseToken?: string }): void {
+  finishLegacyBatchClaim(legacyItemId, options?.leaseToken, (claim) => {
+    releaseTaskItemLease({ itemId: claim.itemId, leaseToken: claim.leaseToken, nowMs: options?.nowMs })
+    run(
+      `UPDATE batch_queue SET status = 'pending', progress = 0, error_message = NULL,
+       started_at = NULL, completed_at = NULL WHERE id = ?`,
+      [legacyItemId],
+    )
+  })
 }
 
-export function hasActiveLegacyBatchClaim(legacyItemId: string): boolean {
-  return activeClaims.has(legacyItemId)
+export function hasActiveLegacyBatchClaim(legacyItemId: string, nowMs = Date.now()): boolean {
+  const active = activeClaims.get(legacyItemId)
+  if (!active) return false
+  if (active.onLeaseLost || active.claim.leaseExpiresAt >= nowMs) return true
+  clearActiveClaim(legacyItemId)
+  return false
+}
+
+export function forgetLegacyBatchClaim(legacyItemId: string, leaseToken: string): void {
+  if (activeClaims.get(legacyItemId)?.claim.leaseToken === leaseToken) clearActiveClaim(legacyItemId)
 }
 
 export function pauseLegacyBatchTask(jobId: string, options?: { nowMs?: number }): void {
@@ -231,7 +304,7 @@ export function cancelLegacyBatchTask(jobId: string, options?: { nowMs?: number 
     )
     if (rows.length === 0) break
     const chunk = rows.map((row) => String(row.legacy_item_id || '')).filter(Boolean)
-    chunk.forEach((legacyItemId) => activeClaims.delete(legacyItemId))
+    chunk.forEach(clearActiveClaim)
     const placeholders = chunk.map(() => '?').join(', ')
     if (chunk.length > 0) {
       run(
@@ -262,16 +335,13 @@ export function resetLegacyBatchItem(legacyItemId: string, options?: { nowMs?: n
 
 export function releaseAllLegacyBatchClaims(options?: { nowMs?: number }): number {
   const entries = [...activeClaims.entries()]
-  entries.forEach(([legacyItemId, claim]) => {
+  entries.forEach(([legacyItemId, { claim }]) => {
     try {
-      releaseTaskItemLease({ itemId: claim.itemId, leaseToken: claim.leaseToken, nowMs: options?.nowMs })
-      run(
-        `UPDATE batch_queue SET status = 'pending', progress = 0, error_message = NULL,
-         started_at = NULL, completed_at = NULL WHERE id = ?`,
-        [legacyItemId],
-      )
+      releaseLegacyBatchItem(legacyItemId, { nowMs: options?.nowMs, leaseToken: claim.leaseToken })
+    } catch (error) {
+      if (!isLeaseConflict(error)) console.warn('[Batch] Could not release OCR lease at shutdown', error)
     } finally {
-      activeClaims.delete(legacyItemId)
+      clearActiveClaim(legacyItemId)
     }
   })
   if (entries.length > 0) scheduleDatabaseSave()

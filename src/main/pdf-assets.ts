@@ -403,7 +403,7 @@ export function getFileFingerprint(filePath: string): { sha256: string; sizeByte
   }
 }
 
-async function getFileFingerprintAsync(filePath: string, onProgress?: (progress: CopyFileProgress) => void): Promise<FileFingerprint> {
+export async function getFileFingerprintAsync(filePath: string, onProgress?: (progress: CopyFileProgress) => void): Promise<FileFingerprint> {
   const stats = await stat(filePath)
   const ext = extname(filePath).toLowerCase()
   const kind: FingerprintKind = ext === '.pdf'

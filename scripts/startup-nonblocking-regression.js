@@ -542,21 +542,21 @@ assert(
     && ocrIpc.includes('releaseAllLegacyBatchClaims()')
     && ocrIpc.includes('let recoverableQueueItemIdsByDocId = new Map<string, string>()')
     && ocrIpc.includes('await transactionAsync(() => {')
-    && ocrIpc.includes('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency)')
+    && ocrIpc.includes('createRecoverableBatchOcrItems(persistedChunk, documentConcurrency, options)')
     && !ocrIpc.includes('transactionAsync(() => undefined')
     && ocrIpc.includes('runBoundedDocumentWorkers')
-    && ocrIpc.includes("updateRecoverableBatchOcrItem(recoverableQueueItemIdsByDocId, docId, 'processing')")
+    && ocrIpc.includes('claimRecoverableBatchOcrItem(itemId, docId, controller)')
     && ocrIpc.includes('!ocrRuntimeShuttingDown')
-    && ocrIpc.includes("result.success ? 'completed' : 'failed'"),
+    && ocrIpc.includes("result.success ? 'completed' : controller.signal.aborted && !result.timedOut ? 'pending' : 'failed'"),
   'All batch OCR should persist for recovery, run a bounded worker pool, and release leases on shutdown so large uploads survive restarts.',
 )
 assert(
   batchProcessor.includes('async shutdownRuntime')
     && batchProcessor.includes('this.activeControllers.forEach((controller) => controller.abort())')
-    && batchProcessor.includes('this.resetQueueItemForResume(job, docId)')
+    && batchProcessor.includes('this.resetQueueItemForResume(itemId, claim, docId)')
     && batchProcessor.includes('recognizePdfAsync(pdfPath, undefined, {')
     && batchProcessor.includes('signal: controller.signal')
-    && batchProcessor.includes('releaseLegacyBatchItem(itemId)')
+    && batchProcessor.includes('releaseLegacyBatchItem(itemId, { leaseToken:')
     && batchProcessor.includes('releaseAllLegacyBatchClaims()'),
   'Batch processor shutdown should cancel active OCR uploads and leave the active queue item resumable.',
 )

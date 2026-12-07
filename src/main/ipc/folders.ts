@@ -1,4 +1,5 @@
 import { ipcMain, dialog, shell } from 'electron'
+import type { WebContents } from 'electron'
 import { queryAll, queryOne, run, saveDatabase, scheduleDatabaseSave, transaction, transactionAsync } from '../database'
 import { nanoid } from 'nanoid'
 import { join, extname } from 'path'
@@ -28,7 +29,8 @@ import {
 import { buildCumulativeFolderDocumentCounts, resolveFolderAndDescendantIds } from '../folder-scope'
 import { allowManagedFileAccessPaths } from '../file-access'
 import { importSelectionService } from '../import-selections'
-import { ensureLibraryFolder } from '../library-folder-placement'
+import { ensureLibraryFolder, ensureLibraryImportRoot } from '../library-folder-placement'
+import { applyLibraryFolderRecovery, previewLibraryFolderRecovery, type LibraryFolderRecoveryPlan } from '../library-folder-recovery'
 import { getLibraryDiskFolder } from '../library-file-sync'
 import {
   assertDocumentIdsInLibraryProject,
@@ -699,6 +701,52 @@ function collectSupportedFolderFiles(dirPath: string): FolderImportFile[] {
 }
 
 export function registerFolderIpc(): void {
+  type RecoveryRequest = { controller: AbortController; plan?: LibraryFolderRecoveryPlan; applying?: boolean }
+  const pendingRecoveries = new WeakMap<WebContents, RecoveryRequest>()
+
+  ipcMain.handle('folders:previewImportRecovery', async (event) => {
+    const previous = pendingRecoveries.get(event.sender)
+    if (previous?.applying) throw new Error('正在恢复文献目录，请稍候')
+    previous?.controller.abort()
+    const request: RecoveryRequest = { controller: new AbortController() }
+    pendingRecoveries.set(event.sender, request)
+    const projectId = getActiveLibraryProjectId()
+    try {
+      const selection = await dialog.showOpenDialog({ title: '选择导入前存放原文件的目录', properties: ['openDirectory'] })
+      if (selection.canceled || !selection.filePaths[0] || request.controller.signal.aborted) return null
+      const plan = await previewLibraryFolderRecovery(projectId, selection.filePaths[0], SUPPORTED_FOLDER_IMPORT_EXTENSIONS, request.controller.signal)
+      if (getActiveLibraryProjectId() !== projectId) throw new Error('文献项目已切换，请重新扫描目录')
+      if (request.controller.signal.aborted) return null
+      request.plan = plan
+      return plan.preview
+    } catch (error) {
+      if (request.controller.signal.aborted) return null
+      throw error
+    } finally {
+      if (!request.plan && pendingRecoveries.get(event.sender) === request) pendingRecoveries.delete(event.sender)
+    }
+  })
+
+  ipcMain.handle('folders:applyImportRecovery', async (event, previewId: string) => {
+    const request = pendingRecoveries.get(event.sender)
+    if (!request?.plan || request.plan.preview.id !== previewId || request.applying) throw new Error('请重新扫描要恢复的目录')
+    request.applying = true
+    try {
+      const result = await applyLibraryFolderRecovery(request.plan)
+      pendingRecoveries.delete(event.sender)
+      return result
+    } finally {
+      request.applying = false
+    }
+  })
+
+  ipcMain.handle('folders:cancelImportRecovery', (event) => {
+    const request = pendingRecoveries.get(event.sender)
+    if (!request || request.applying) return
+    request.controller.abort()
+    pendingRecoveries.delete(event.sender)
+  })
+
   ipcMain.handle('folders:openDisk', async (_event, folderId: string | null) => {
     assertFolderParentAllowed(null, folderId)
     const projectId = getActiveLibraryProjectId()
@@ -725,22 +773,7 @@ export function registerFolderIpc(): void {
         const rootKey = placement.sourceId
         let id = resolved.get(rootKey)
         if (!id) {
-          const prior = queryOne<{ id: string }>(
-            'SELECT id FROM folders WHERE library_project_id = ? AND parent_id IS ? AND external_path = ? ORDER BY id LIMIT 1',
-            [projectId, parentId, placement.rootPath],
-          )
-          if (prior) {
-            id = prior.id
-          } else {
-            let name = placement.rootName
-            let suffix = 2
-            let conflict = findFolderByNameInParent(name, parentId)
-            while (conflict?.external_path && conflict.external_path !== placement.rootPath) {
-              name = `${placement.rootName} (${suffix++})`
-              conflict = findFolderByNameInParent(name, parentId)
-            }
-            id = ensureLibraryFolder(projectId, parentId, name, { externalPath: placement.rootPath }).id
-          }
+          id = ensureLibraryImportRoot(projectId, parentId, placement.rootPath, placement.rootName)
           resolved.set(rootKey, id)
         }
         let folderId: string = id

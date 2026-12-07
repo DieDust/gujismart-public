@@ -30,6 +30,7 @@ import {
 } from '@ant-design/icons'
 import GujiFacsimileProofreader, { getFacsimileTranslationSourceText, isFacsimileProofCandidate } from '../components/GujiFacsimileProofreader'
 import EbookReader, { isManagedTextDocument } from '../components/EbookReader'
+import BookGlossaryModal from '../components/BookGlossaryModal'
 import {
   isParallelTranslationDisplayReady,
   projectParallelTranslationTextToSource,
@@ -131,6 +132,7 @@ type ReaderTranslationQueueItem = ReaderTranslationPayload & {
   priority: ReaderTranslationPriority
   generation: number
   force?: boolean
+  missingOnly?: boolean
 }
 
 function getReaderTranslationKey(payload: Pick<ReaderTranslationPayload, 'pageId' | 'readerPageKey'>): string {
@@ -165,6 +167,7 @@ type ParallelReaderTranslationRequest = {
   pageNum: number
   sourceText: string
   force?: boolean
+  missingOnly?: boolean
   isStale?: () => boolean
 }
 type DragTimer = ReturnType<typeof window.setTimeout> | 0
@@ -1699,8 +1702,10 @@ export default function DocumentView({
   const [translationGlossarySignature, setTranslationGlossarySignature] = useState('none')
   const [translationGlossaryProjects, setTranslationGlossaryProjects] = useState<ResearchProject[]>([])
   const [translationMode, setTranslationMode] = useState<TranslationMode>('balanced')
+  const [bookGlossaryOpen, setBookGlossaryOpen] = useState(false)
+  const [openComparisonRequested, setOpenComparisonRequested] = useState(false)
   const [quickGlossaryModalOpen, setQuickGlossaryModalOpen] = useState(false)
-  const [quickGlossaryScope, setQuickGlossaryScope] = useState<TranslationGlossaryScope>('global')
+  const [quickGlossaryScope, setQuickGlossaryScope] = useState<TranslationGlossaryScope>('book')
   const [quickGlossarySourceTerm, setQuickGlossarySourceTerm] = useState('')
   const [quickGlossaryTargetTerm, setQuickGlossaryTargetTerm] = useState('')
   const [quickGlossaryNote, setQuickGlossaryNote] = useState('')
@@ -1912,11 +1917,11 @@ export default function DocumentView({
   }, [doc?.id, translationModelSignature])
 
   const hasReadyTranslationForSource = useCallback((pageId: string, sourceText: string) => {
+    if (!pageId || !sourceText || pageTranslationHashes[pageId] !== getTranslationSourceHash(pageId, sourceText)) return false
     const units = pageTranslationUnits[pageId] || []
-    if (getReadyTranslationTextFromUnits(units)) return true
+    if (units.length) return Boolean(getReadyTranslationTextFromUnits(units))
     const translationText = pageTranslations[pageId]
-    if (!pageId || !sourceText || !translationText) return false
-    if (pageTranslationHashes[pageId] !== getTranslationSourceHash(pageId, sourceText)) return false
+    if (!translationText) return false
     return !!skippedTranslationPageIds[pageId] || isParallelTranslationDisplayReady(sourceText, translationText)
   }, [getTranslationSourceHash, pageTranslationHashes, pageTranslationUnits, pageTranslations, skippedTranslationPageIds])
 
@@ -1976,13 +1981,14 @@ export default function DocumentView({
   }, [activeTranslationGlossaryProjectId, documentId, startReaderBookTranslation, translationMode])
 
   useEffect(() => {
-    if (!openTranslation || !readerStateReady) return
+    if ((!openTranslation && !openComparisonRequested) || !readerStateReady || documentMode !== 'read') return
     const timer = window.setTimeout(() => {
-      const toggle = document.querySelector<HTMLInputElement>('[data-reader-translation-toggle="true"]')
-      if (toggle && !toggle.checked) toggle.click()
+      const toggle = containerRef.current?.querySelector<HTMLButtonElement>('[data-reader-translation-toggle="true"]')
+      if (toggle && toggle.getAttribute('aria-checked') !== 'true') toggle.click()
+      if (openComparisonRequested) setOpenComparisonRequested(false)
     }, 120)
     return () => window.clearTimeout(timer)
-  }, [openTranslation, readerStateReady])
+  }, [documentMode, openComparisonRequested, openTranslation, readerStateReady])
 
   useEffect(() => {
     let active = true
@@ -2798,8 +2804,9 @@ export default function DocumentView({
 
   useEffect(() => {
     if (!doc?.id || sortedPages.length === 0) return
-    void loadTranslationCacheForPages(sortedPages)
-  }, [doc?.id, loadTranslationCacheForPages, sortedPages])
+    const visible = sortedPages.filter((page) => Math.abs(Number(page.page_num) - (currentPageIndex + 1)) <= 1)
+    void loadTranslationCacheForPages(visible)
+  }, [currentPageIndex, doc?.id, loadTranslationCacheForPages, sortedPages])
 
   const restoreTranslationFromCache = useCallback(async (pageId: string, pageNum: number, sourceText: string, cachePageId = pageId) => {
     if (!doc?.id || !pageId || !cachePageId || !sourceText) return false
@@ -2810,9 +2817,7 @@ export default function DocumentView({
         window.api.getPageTranslationUnits(cachePageId).catch(() => []),
       ])
       if (activeDocumentIdRef.current !== targetDocId) return false
-      if (units.length > 0) {
-        setPageTranslationUnits((current) => ({ ...current, [pageId]: units }))
-      }
+      setPageTranslationUnits((current) => ({ ...current, [pageId]: units }))
       const readyUnitText = getReadyTranslationTextFromUnits(units)
       if (readyUnitText) {
         setPageTranslations((current) => ({ ...current, [pageId]: readyUnitText }))
@@ -2825,7 +2830,7 @@ export default function DocumentView({
         })
         return true
       }
-      const match = Array.isArray(rows) ? findTranslationCacheMatch(rows, cachePageId, sourceText) : null
+      const match = units.length === 0 && Array.isArray(rows) ? findTranslationCacheMatch(rows, cachePageId, sourceText) : null
       if (!match) return false
       setPageTranslations((current) => ({ ...current, [pageId]: String(match.translationText || match.row.translation_text) }))
       setPageTranslationHashes((current) => ({ ...current, [pageId]: getTranslationSourceHash(pageId, sourceText) }))
@@ -2886,11 +2891,13 @@ export default function DocumentView({
     pageNum,
     sourceText,
     force = false,
+    missingOnly = false,
     isStale,
   }: ParallelReaderTranslationRequest): Promise<string | null> => {
     if (!doc?.id || !pageId || !sourceText) return null
     if (isStale?.()) return null
     const taskId = `reader-${cachePageId}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const targetDocId = doc.id
     translationTaskIdsRef.current.set(pageId, taskId)
     try {
       const result = await window.api.translatePageUnits({
@@ -2901,14 +2908,23 @@ export default function DocumentView({
         glossaryProjectId: activeTranslationGlossaryProjectId,
         style: DEFAULT_TRANSLATION_STYLE,
         force,
+        missingOnly,
         priority: 'current',
         documentTitle: doc.title || '',
         pageContextBefore: getAdjacentTranslationContext(cachePageId, -1),
         pageContextAfter: getAdjacentTranslationContext(cachePageId, 1),
       })
-      if (isStale?.()) return null
+      if (isStale?.() || activeDocumentIdRef.current !== targetDocId) return null
       setPageTranslationUnits((current) => ({ ...current, [pageId]: result.units }))
       return result.translationText
+    } catch (error) {
+      if (activeDocumentIdRef.current === targetDocId && !isStale?.()) {
+        const units = await window.api.getPageTranslationUnits(cachePageId).catch(() => null)
+        if (units && activeDocumentIdRef.current === targetDocId && !isStale?.()) {
+          setPageTranslationUnits((current) => ({ ...current, [pageId]: units }))
+        }
+      }
+      throw error
     } finally {
       if (translationTaskIdsRef.current.get(pageId) === taskId) {
         translationTaskIdsRef.current.delete(pageId)
@@ -5246,6 +5262,7 @@ export default function DocumentView({
         pageNum: item.pageNum,
         sourceText,
         force: item.force,
+        missingOnly: item.missingOnly,
         isStale: () => (
           item.generation !== translationCurrentGenerationRef.current
           || translationInFlightGenerationRef.current.get(translationKey) !== item.generation
@@ -5336,6 +5353,10 @@ export default function DocumentView({
       ) {
         return
       }
+      if (translationInFlightRef.current.has(translationKey)) {
+        translationCurrentPageIdRef.current = translationKey
+        return
+      }
       translationCurrentGenerationRef.current += 1
       const generation = translationCurrentGenerationRef.current
       translationCurrentPageIdRef.current = translationKey
@@ -5345,7 +5366,9 @@ export default function DocumentView({
         translationCurrentActiveGenerationRef.current = 0
         return
       }
-      const currentItem: ReaderTranslationQueueItem = { ...payload, text: sourceText, priority, generation, force: options.force }
+      const currentItem: ReaderTranslationQueueItem = {
+        ...payload, text: sourceText, priority, generation, force: options.force, missingOnly: options.missingOnly,
+      }
       void runQueuedReaderTranslation(currentItem, false).finally(() => drainReaderTranslationQueue())
       drainReaderTranslationQueue()
       return
@@ -5357,7 +5380,9 @@ export default function DocumentView({
     const effectiveGeneration = generation > 0 ? generation : translationCurrentGenerationRef.current + 1
     if (generation <= 0 && priority === 'book') translationCurrentGenerationRef.current = effectiveGeneration
     if (translationInFlightGenerationRef.current.get(translationKey) === effectiveGeneration) return
-    const prefetchItem: ReaderTranslationQueueItem = { ...payload, text: sourceText, priority, generation: effectiveGeneration, force: options.force }
+    const prefetchItem: ReaderTranslationQueueItem = {
+      ...payload, text: sourceText, priority, generation: effectiveGeneration, force: options.force, missingOnly: options.missingOnly,
+    }
     const queue = translationQueueRef.current
       .filter((item) => item.generation === effectiveGeneration && getReaderTranslationKey(item) !== translationKey)
     translationQueueRef.current = priority === 'book'
@@ -5366,8 +5391,7 @@ export default function DocumentView({
     drainReaderTranslationQueue()
   }, [drainReaderTranslationQueue, hasReadyTranslationForSource])
 
-  const updateReaderTranslationUnit = useCallback(async (pageId: string, unitId: string, translationText: string) => {
-    const expectedRevisionId = (pageTranslationUnits[pageId] || []).find((unit) => unit.id === unitId)?.currentRevisionId || null
+  const updateReaderTranslationUnit = useCallback(async (pageId: string, unitId: string, translationText: string, expectedRevisionId: string | null) => {
     const updated = await window.api.updateTranslationUnit(unitId, {
       translationText,
       manualOverride: true,
@@ -5383,7 +5407,7 @@ export default function DocumentView({
       }))
       return { ...current, [pageId]: nextUnits }
     })
-  }, [pageTranslationUnits])
+  }, [])
 
   const retranslateReaderTranslationUnit = useCallback(async (payload: ReaderTranslationPayload, unitId: string) => {
     if (!doc?.id) return
@@ -5425,7 +5449,7 @@ export default function DocumentView({
       message.info('请先在阅读器中选中文本')
       return
     }
-    setQuickGlossaryScope(activeTranslationGlossaryProjectId ? 'project' : 'global')
+    setQuickGlossaryScope('book')
     setQuickGlossarySourceTerm(sourceTerm.slice(0, 160))
     setQuickGlossaryTargetTerm('')
     setQuickGlossaryNote('')
@@ -5446,6 +5470,7 @@ export default function DocumentView({
     try {
       await window.api.upsertTranslationGlossaryTerm({
         scope: quickGlossaryScope,
+        docId: quickGlossaryScope === 'book' ? documentId : null,
         projectId: quickGlossaryScope === 'project' ? activeTranslationGlossaryProjectId : null,
         sourceTerm,
         targetTerm,
@@ -5463,7 +5488,7 @@ export default function DocumentView({
       console.error(error)
       message.error(getErrorMessage(error, '保存术语失败'))
     }
-  }, [activeTranslationGlossaryProjectId, clearReaderTranslationRuntime, quickGlossaryNote, quickGlossaryScope, quickGlossarySourceTerm, quickGlossaryTargetTerm])
+  }, [activeTranslationGlossaryProjectId, clearReaderTranslationRuntime, documentId, quickGlossaryNote, quickGlossaryScope, quickGlossarySourceTerm, quickGlossaryTargetTerm])
 
   const handleOcrActionMenuClick: MenuProps['onClick'] = ({ key }) => {
     if (key === 'rerun-ocr') {
@@ -6334,6 +6359,12 @@ export default function DocumentView({
               <ExportOutlined /> 导出 <DownOutlined />
             </Button>
           </Dropdown>
+          {documentMode === 'proof' && hasAnyOcrText ? (
+            <Button size="small" onClick={() => {
+              setDocumentMode('read')
+              setOpenComparisonRequested(true)
+            }}>原译对照</Button>
+          ) : null}
           <Button
             size="small"
             icon={<RobotOutlined />}
@@ -6420,6 +6451,7 @@ export default function DocumentView({
                 clearReaderTranslationRuntime()
               }}
               onAddSelectedTerm={openQuickGlossaryTermModal}
+              onOpenBookGlossary={() => setBookGlossaryOpen(true)}
               onReaderStateChange={(state) => {
                 if (temporaryNavigationRef.current) return
                 saveReaderStateSoon({
@@ -6517,6 +6549,7 @@ export default function DocumentView({
               clearReaderTranslationRuntime()
             }}
             onAddSelectedTerm={openQuickGlossaryTermModal}
+            onOpenBookGlossary={() => setBookGlossaryOpen(true)}
             onLiteraturePagesCalibrated={async (calibratedPages) => {
               // Apply mapping from main process immediately (no re-fetch race).
               if (Array.isArray(calibratedPages) && calibratedPages.length > 0) {
@@ -7242,6 +7275,10 @@ export default function DocumentView({
           </div>
         </Space>
       </Modal>
+      {bookGlossaryOpen ? (
+        <BookGlossaryModal key={documentId} docId={documentId} projectId={activeTranslationGlossaryProjectId}
+          onClose={() => setBookGlossaryOpen(false)} />
+      ) : null}
       <Modal
         title="加入翻译术语表"
         open={quickGlossaryModalOpen}
@@ -7258,6 +7295,7 @@ export default function DocumentView({
               onChange={(value) => setQuickGlossaryScope(value)}
               style={{ width: '100%', marginTop: 6 }}
               options={[
+                { value: 'book', label: '本书术语表' },
                 { value: 'global', label: '全局术语表' },
                 {
                   value: 'project',

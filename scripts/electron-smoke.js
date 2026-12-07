@@ -6,6 +6,7 @@ const path = require('path')
 const LABELS = {
   welcomeTitle: '\u6587\u732e\u7ba1\u7406',
   library: '\u6587\u732e\u5e93',
+  folders: '\u6587\u4ef6\u5939',
   knowledge: '\u77e5\u8bc6\u56fe\u8c31',
   search: '\u68c0\u7d22',
   citation: '\u5f15\u7528\u683c\u5f0f',
@@ -356,6 +357,40 @@ async function importFilesWithCapabilities(window, filePaths) {
   }
 }
 
+async function verifyPaddleTokenUsageSettings(window) {
+  const labels = ['OCR fixture A', 'OCR fixture B']
+  const tokens = ['fixture-ocr-secret-4031', 'fixture-ocr-secret-8274']
+  const entries = await window.evaluate(async ({ labels, tokens }) => {
+    await window.api.addPaddleOcrToken(labels[0], tokens[0])
+    const pool = await window.api.addPaddleOcrToken(labels[1], tokens[1])
+    return pool.entries.filter((entry) => labels.includes(entry.label))
+  }, { labels, tokens })
+
+  try {
+    await window.locator('button.settings-nav-item').filter({ hasText: /^OCR$/ }).click()
+    await window.getByRole('button', { name: /\u98de\u6868\u4e91\u7aef OCR/ }).click()
+    await window.getByRole('button', { name: /\u5237\u65b0\u7528\u91cf/ }).click()
+    for (let index = 0; index < entries.length; index += 1) {
+      const row = window.locator('.ant-list-item').filter({ hasText: labels[index] })
+      const usage = row.locator(`[aria-label="${labels[index]} \u4eca\u65e5\u7528\u91cf"]`)
+      await usage.waitFor({ state: 'visible', timeout: 8000 })
+      expectContains(await usage.innerText(), 'PaddleOCR-VL-1.8', 'the current model in each Token row')
+      expectContains(await usage.innerText(), '0 \u9875', 'the initial local page count')
+      expectContains(await row.innerText(), tokens[index].slice(-4), 'the masked Token suffix')
+      if ((await row.innerText()).includes(tokens[index])) throw new Error('The OCR settings exposed a plaintext Token')
+    }
+    const quotaLink = window.getByRole('link', { name: /\u98de\u6868\u989d\u5ea6\u4e0e\u4ee4\u724c/ })
+    if (entries.length !== 2 || await quotaLink.getAttribute('href') !== 'https://aistudio.baidu.com/paddleocr') {
+      throw new Error('Expected separate Token usage rows and the official quota link')
+    }
+  } finally {
+    await window.evaluate(async (ids) => {
+      for (const id of ids) await window.api.removePaddleOcrToken(id)
+    }, entries.map((entry) => entry.id).reverse())
+  }
+  console.log('[smoke] PaddleOCR settings show separate local usage rows and link to the official quota panel.')
+}
+
 async function verifyLibrarySearchSubmit(window, userDataDir) {
   const hitTitle = 'library-submit-hit-alpha'
   const missTitle = 'library-submit-miss-beta'
@@ -498,6 +533,105 @@ async function verifyLibrarySearchSubmit(window, userDataDir) {
     const text = Array.from(document.querySelectorAll('[data-library-document-card="true"]')).map((node) => node.textContent || '').join('\n')
     return text.includes(hit) && !text.includes(miss)
   }, { hit: hitTitle, miss: missTitle }, { timeout: 8000 })
+
+  await verifyLibraryFilterReset(window, hitTitle, missTitle)
+  await verifyLibraryToolbarLayout(window)
+}
+
+async function verifyLibraryFilterReset(window, folderDocument, otherDocument) {
+  const filterChip = window.locator('.library-filter-chip')
+  const search = window.locator('input[data-library-search-input="true"]')
+  const waitForDocuments = (showFolderDocument, showOtherDocument) => window.waitForFunction((expected) => {
+    const cards = Array.from(document.querySelectorAll('[data-library-document-card="true"]'))
+    const titles = cards.map((card) => card.textContent || '')
+    return titles.some((title) => title.includes(expected.folderDocument)) === expected.showFolderDocument
+      && titles.some((title) => title.includes(expected.otherDocument)) === expected.showOtherDocument
+  }, { folderDocument, otherDocument, showFolderDocument, showOtherDocument }, { timeout: 8000 })
+
+  const keyword = 'library-submit'
+  await search.fill(keyword)
+  await submitLibrarySearch(window)
+  await waitForDocuments(true, true)
+
+  await clickMenu(window, LABELS.folders)
+  await window.locator('.folder-card').filter({ has: window.getByRole('heading', { name: 'scope-folder-target', exact: true }) }).click({ button: 'right' })
+  await window.getByText('\u5728\u6587\u732e\u5e93\u4e2d\u6253\u5f00', { exact: true }).click()
+  await waitForLibrarySearchInput(window)
+  await filterChip.filter({ hasText: 'scope-folder-target' }).waitFor({ state: 'visible' })
+  await waitForDocuments(true, false)
+
+  await window.getByRole('button', { name: '\u6253\u5f00 AI \u52a9\u624b' }).click()
+  const aiPanel = window.locator('.ai-floating-panel')
+  await aiPanel.getByText(/scope-folder-target\u5df2\u52a0\u8f7d\u6587\u732e/).first().waitFor({ state: 'visible', timeout: 8000 })
+  await aiPanel.locator('.ai-floating-panel-header button').click()
+  await aiPanel.waitFor({ state: 'hidden' })
+
+  await filterChip.getByRole('button', { name: '\u6e05\u9664\u6587\u732e\u7b5b\u9009' }).click()
+  await filterChip.waitFor({ state: 'detached' })
+  await waitForDocuments(true, true)
+
+  await clickMenu(window, LABELS.settings)
+  await openLibraryView(window)
+  await filterChip.waitFor({ state: 'detached' })
+  await waitForDocuments(true, true)
+  if (await search.inputValue() !== keyword) {
+    throw new Error('Clearing the library filter discarded the submitted search')
+  }
+
+  const tag = window.locator('.library-sidebar-section[data-section="tag"]').getByText('scope-tag-target', { exact: true })
+  await tag.click()
+  await filterChip.filter({ hasText: 'scope-tag-target' }).waitFor({ state: 'visible' })
+  await waitForDocuments(false, true)
+  await tag.click()
+  await filterChip.waitFor({ state: 'detached' })
+  await waitForDocuments(true, true)
+
+  await search.fill('')
+  await submitLibrarySearch(window)
+  console.log('[smoke] Library folder filter clears across tab switches, search is preserved, and the last tag can be toggled off.')
+}
+
+async function verifyLibraryToolbarLayout(window) {
+  const before = await window.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+  try {
+    for (const size of [{ width: 1400, height: 820 }, { width: 1040, height: 720 }]) {
+      await window.setViewportSize(size)
+      const layout = await window.evaluate(({ width, height }) => {
+        const actualSize = { width: window.innerWidth, height: window.innerHeight }
+        if (Math.abs(window.innerWidth - width) > 1 || Math.abs(window.innerHeight - height) > 1) return false
+        const sidebar = document.querySelector('.library-sidebar-sections')
+        const smart = document.querySelector('.library-sidebar-section[data-section="smart"]')
+        const toolbar = document.querySelector('.library-toolbar')
+        const actions = document.querySelector('.library-toolbar-actions')
+        const filters = document.querySelector('.library-toolbar-filters')
+        const floatingAi = document.querySelector('button.ai-float-button-rect')
+        if (!sidebar || !smart || !toolbar || !actions || !filters || !floatingAi) {
+          return { actualSize, rendered: false }
+        }
+
+        const sidebarRect = sidebar.getBoundingClientRect()
+        const smartRect = smart.getBoundingClientRect()
+        const toolbarRect = toolbar.getBoundingClientRect()
+        const actionsRect = actions.getBoundingClientRect()
+        const filtersRect = filters.getBoundingClientRect()
+        return {
+          actualSize,
+          checks: {
+            toolbarFits: toolbar.scrollWidth <= toolbar.clientWidth + 1 && actionsRect.right <= toolbarRect.right,
+            rowsSeparate: filtersRect.top >= actionsRect.bottom,
+            sidebarFits: smartRect.top >= sidebarRect.top - 1 && sidebar.scrollHeight <= sidebar.clientHeight + 1,
+            hasOneAiEntry: !toolbar.textContent.includes('AI \u52a9\u624b') && floatingAi.getBoundingClientRect().width > 0,
+          },
+        }
+      }, size)
+      if (!layout?.checks || !Object.values(layout.checks).every(Boolean)) {
+        throw new Error(`Library toolbar or sidebar does not fit ${JSON.stringify(size)}: ${JSON.stringify(layout)}`)
+      }
+    }
+  } finally {
+    await window.setViewportSize(before)
+  }
+  console.log('[smoke] Library toolbar and sidebar fit wide and narrow windows with one AI entry.')
 }
 
 async function verifyLibraryIncrementalLoading(window, userDataDir) {
@@ -1828,6 +1962,7 @@ async function run() {
 
     await clickMenu(window, LABELS.settings)
     await verifyMainText(window, '\u4fdd\u5b58\u8bbe\u7f6e')
+    await verifyPaddleTokenUsageSettings(window)
 
     await verifyLibrarySearchSubmit(window, userDataDir)
     await verifyLibraryIncrementalLoading(window, userDataDir)

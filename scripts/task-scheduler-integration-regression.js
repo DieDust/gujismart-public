@@ -276,6 +276,53 @@ async function run() {
     assert.strictEqual(scheduler.getTaskItem(secondCompatibleItem.taskItemId).status, 'error')
     assert.strictEqual(database.queryOne('SELECT status FROM batch_queue WHERE id = ?', [secondCompatibleItem.legacyItemId]).status, 'failed')
 
+    const renewableBatch = batchCompatibility.createLegacyBatchTask(['compat-doc-1', 'compat-doc-2'], 2)
+    const [renewedItem, canceledItem] = renewableBatch.items
+    const leaseMs = 900
+    const clockStarted = Date.now()
+    let lost = false
+    const original = batchCompatibility.startLegacyBatchItem(renewedItem.legacyItemId, 'documents-batch-ocr:fixture', {
+      leaseMs,
+      onLeaseLost: () => { lost = true },
+    })
+    const initialExpiration = original.leaseExpiresAt
+    await new Promise((resolve) => setTimeout(resolve, leaseMs + 250))
+    const renewed = database.queryOne('SELECT heartbeat_at, lease_expires_at, attempt_count, active_attempt_id FROM task_items WHERE id = ?', [renewedItem.taskItemId])
+    const renewedAttempt = database.queryOne('SELECT heartbeat_at FROM task_attempts WHERE id = ?', [original.attemptId])
+    assert.strictEqual(lost, false)
+    assert(Date.now() > initialExpiration)
+    assert(renewed.heartbeat_at > clockStarted)
+    assert(renewed.lease_expires_at > Date.now())
+    assert.strictEqual(renewedAttempt.heartbeat_at, renewed.heartbeat_at)
+    assert.strictEqual(renewed.attempt_count, 1)
+    assert.strictEqual(renewed.active_attempt_id, original.attemptId)
+    expectCode(() => batchCompatibility.startLegacyBatchItem(renewedItem.legacyItemId, 'batch-processor:fixture', {
+      recoverInterrupted: true,
+    }), 'task_item_not_claimable')
+    expectCode(() => batchCompatibility.completeLegacyBatchItem(renewedItem.legacyItemId), 'legacy_batch_lease_missing')
+
+    // Simulate closing the process without releasing its lease. Recovery can
+    // start now, even though the old worker had renewed before it stopped.
+    batchCompatibility.forgetLegacyBatchClaim(renewedItem.legacyItemId, original.leaseToken)
+    const recovered = batchCompatibility.startLegacyBatchItem(renewedItem.legacyItemId, 'batch-processor:fixture', {
+      recoverInterrupted: true,
+    })
+    assert.strictEqual(recovered.attemptNo, 2)
+    expectCode(() => batchCompatibility.completeLegacyBatchItem(renewedItem.legacyItemId, {
+      leaseToken: original.leaseToken,
+    }), 'legacy_batch_lease_missing')
+    batchCompatibility.completeLegacyBatchItem(renewedItem.legacyItemId, { leaseToken: recovered.leaseToken })
+
+    let didAbort = false
+    batchCompatibility.startLegacyBatchItem(canceledItem.legacyItemId, 'batch-processor:fixture', {
+      leaseMs,
+      onLeaseLost: () => { didAbort = true },
+    })
+    scheduler.cancelTaskJob(renewableBatch.jobId)
+    await new Promise((resolve) => setTimeout(resolve, leaseMs / 2))
+    assert.strictEqual(didAbort, true, 'revoking a lease aborts its owning OCR worker')
+    assert.strictEqual(batchCompatibility.hasActiveLegacyBatchClaim(canceledItem.legacyItemId), false)
+
     const importBridge1 = importCompatibility.registerLegacyImportQueueState({
       version: 2,
       savedAt: '2026-01-01T00:00:00.000Z',

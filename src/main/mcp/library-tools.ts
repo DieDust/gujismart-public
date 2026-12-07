@@ -15,6 +15,7 @@ import type {
   LibraryOrganizationValues,
 } from '../../shared/types'
 import { resolveCanonicalPageContent } from '../canonical-content'
+import { readSavedPageTranslation } from '../translation-service'
 import { queryAll, queryOne } from '../database'
 import { listDocumentsPage } from '../ipc/documents'
 import { resolveSearchEvidence } from '../search-evidence-resolver'
@@ -187,6 +188,10 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         limit: { type: 'number', description: `Max documents to return (1-${MAX_SEARCH_LIMIT}, default ${DEFAULT_SEARCH_LIMIT})` },
         folderId: { type: 'string', description: 'Optional folder id scope' },
         tagId: { type: 'string', description: 'Optional tag id scope' },
+        translationScope: {
+          type: 'string', enum: ['source', 'translation', 'all'],
+          description: 'Search original text, saved translations, or both (default).',
+        },
         docIds: {
           type: 'array',
           items: { type: 'string' },
@@ -232,10 +237,15 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'get_page_text',
     description:
-      'Read canonical OCR/proof text for one page or a small page range. Default omits content hashes; use detail:"full" to include sourceHash.',
+      'Read canonical OCR/proof text, saved translations, or aligned paragraphs. Default omits content hashes; use detail:"full" to include sourceHash.',
     inputSchema: {
       type: 'object',
       properties: {
+        textKind: {
+          type: 'string', enum: ['source', 'translation', 'parallel'],
+          description: 'Read original text, saved translated paragraphs, or aligned pairs. Default: source.',
+        },
+        paragraphOffset: { type: 'integer', minimum: 0, description: 'Offset for saved paragraphs on each page (default: 0).' },
         docId: { type: 'string' },
         pageNum: { type: 'number', description: '1-based page number (required if pageId omitted)' },
         pageId: { type: 'string', description: 'Page row id (optional alternative to pageNum)' },
@@ -452,6 +462,7 @@ export async function callLibraryTool(
         autoReindex: false,
         resultMode: 'preview',
       }
+      if (input.translationScope === 'source' || input.translationScope === 'translation') options.translationScope = input.translationScope
       if (input.folderId) options.folderId = String(input.folderId)
       if (input.tagId) options.tagId = String(input.tagId)
       if (Array.isArray(input.docIds)) {
@@ -614,6 +625,11 @@ export async function callLibraryTool(
     case 'get_page_text': {
       const docId = String(input.docId || '').trim()
       if (!docId) return toolError('invalid_args', 'docId is required')
+      if (!queryOne('SELECT 1 FROM library_project_documents WHERE document_id = ? AND project_id = ?', [docId, getActiveLibraryProjectId()])) {
+        return toolError('not_found', 'Document not found in the active library project')
+      }
+      const textKind = input.textKind === 'parallel' || input.textKind === 'translation' ? input.textKind : 'source'
+      const paragraphOffset = Math.max(0, Math.trunc(Number(input.paragraphOffset) || 0))
       const full = isFullDetail(input)
       const pageId = String(input.pageId || '').trim()
       const startPage = Math.max(1, Math.round(Number(input.pageNum || 0)) || 0)
@@ -629,8 +645,9 @@ export async function callLibraryTool(
         pageRows = [{ id: row.id, page_num: row.page_num, literature_page_num: row.literature_page_num }]
       } else {
         if (!startPage) return toolError('invalid_args', 'pageNum or pageId is required')
-        if (endPage - startPage + 1 > MAX_PAGE_RANGE) {
-          return toolError('invalid_args', `page range cannot exceed ${MAX_PAGE_RANGE} pages`)
+        const maxRange = textKind === 'source' ? MAX_PAGE_RANGE : 4
+        if (endPage - startPage + 1 > maxRange) {
+          return toolError('invalid_args', `page range cannot exceed ${maxRange} pages`)
         }
         // pageNum accepts physical index (default) for navigation compatibility.
         pageRows = queryAll<{ id: string; page_num: number; literature_page_num?: number | null }>(
@@ -656,7 +673,17 @@ export async function callLibraryTool(
             /** Continuity-resolved printed literature page (prefer for citations). */
             literaturePageNum,
             source: canonical.source,
-            text: clipText(canonical.text),
+            ...(textKind !== 'translation' ? { text: clipText(canonical.text) } : {}),
+          }
+          if (textKind !== 'source') {
+            const parts = readSavedPageTranslation(row.id)
+            const selected = parts.slice(paragraphOffset, paragraphOffset + 28)
+            entry.translatedParagraphCount = parts.length
+            entry.nextParagraphOffset = paragraphOffset + selected.length < parts.length ? paragraphOffset + selected.length : null
+            entry.paragraphs = selected.map((part) => ({
+              unitId: part.unitId, translation: clipText(part.translationText, 1200), manual: part.manual,
+              ...(textKind === 'parallel' ? { source: clipText(part.sourceText, 1200) } : {}),
+            }))
           }
           if (full) entry.sourceHash = canonical.sourceHash
           pages.push(entry)

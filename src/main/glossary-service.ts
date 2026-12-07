@@ -1,6 +1,6 @@
 import { createHash } from 'crypto'
 import { nanoid } from 'nanoid'
-import { queryAll, queryOne, run, saveDatabase, transaction } from './database'
+import { queryAll, queryOne, run, saveDatabase, scheduleDatabaseSave, transaction } from './database'
 import type {
   ActiveTranslationGlossaryPayload,
   ActiveTranslationGlossaryResult,
@@ -15,6 +15,8 @@ export interface TranslationGlossary {
   name: string
   scope: TranslationGlossaryScope
   project_id: string | null
+  doc_id?: string | null
+  prepared_source_hash?: string | null
   created_at: string
   updated_at: string
 }
@@ -51,7 +53,7 @@ function hasCjk(value: string): boolean {
   return /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(value)
 }
 
-function termMatchesText(term: TranslationGlossaryTerm, text: string): boolean {
+export function termMatchesText(term: Pick<TranslationGlossaryTerm, 'source_term' | 'case_sensitive'>, text: string): boolean {
   const source = normalizeTerm(term.source_term)
   if (!source || !text) return false
   if (hasCjk(source)) return text.includes(source)
@@ -59,6 +61,25 @@ function termMatchesText(term: TranslationGlossaryTerm, text: string): boolean {
     return new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(source)}(?=$|[^\\p{L}\\p{N}_])`, 'u').test(text)
   }
   return new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(source)}(?=$|[^\\p{L}\\p{N}_])`, 'iu').test(text)
+}
+
+export function findBookGlossary(docId: string): TranslationGlossary | null {
+  return queryOne<TranslationGlossary>(
+    "SELECT * FROM translation_glossaries WHERE scope = 'book' AND doc_id = ?", [docId],
+  )
+}
+
+function ensureBookGlossary(docId: string): TranslationGlossary {
+  const safeDocId = normalizeProjectId(docId)
+  const existing = findBookGlossary(safeDocId)
+  if (existing) return existing
+  if (!queryOne('SELECT 1 FROM documents WHERE id = ?', [safeDocId])) throw new Error('文献不存在')
+  const now = nowIso()
+  run(
+    'INSERT OR IGNORE INTO translation_glossaries (id, name, scope, doc_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [`glossary_book_${safeDocId}`, '本书术语表', 'book', safeDocId, now, now],
+  )
+  return requireQueryResult(findBookGlossary(safeDocId), '本书术语表无法打开')
 }
 
 function getProjectGlossaryId(projectId: string): string {
@@ -111,6 +132,7 @@ function getGlossaryForPayload(payload: TranslationGlossaryTermPayload): Transla
     if (!glossary) throw new Error('术语表不存在')
     return glossary
   }
+  if (payload.scope === 'book' || payload.docId) return ensureBookGlossary(normalizeProjectId(payload.docId))
   if (payload.scope === 'project' || payload.projectId) return ensureProjectGlossary(normalizeProjectId(payload.projectId))
   return ensureGlobalGlossary()
 }
@@ -120,7 +142,12 @@ export function listTranslationGlossaryTerms(payload: TranslationGlossaryListOpt
   const params: unknown[] = []
   const where: string[] = []
   if (!payload.includeDisabled) where.push('t.enabled = 1')
-  if (payload.scope === 'global') {
+  if (payload.scope === 'book') {
+    const docId = normalizeProjectId(payload.docId)
+    if (!docId) return []
+    where.push("g.scope = 'book' AND g.doc_id = ?")
+    params.push(docId)
+  } else if (payload.scope === 'global') {
     where.push("g.scope = 'global'")
   } else if (payload.scope === 'project') {
     where.push("g.scope = 'project'")
@@ -129,14 +156,14 @@ export function listTranslationGlossaryTerms(payload: TranslationGlossaryListOpt
       where.push('g.project_id = ?')
       params.push(projectId)
     }
-  }
+  } else where.push("g.scope <> 'book'")
   const search = normalizeTerm(payload.search)
   if (search) {
     where.push('(t.source_term LIKE ? OR t.target_term LIKE ? OR t.note LIKE ?)')
     params.push(`%${search}%`, `%${search}%`, `%${search}%`)
   }
   const sql = `
-    SELECT t.*, g.scope, g.project_id, g.name as glossary_name
+    SELECT t.*, g.scope, g.project_id, g.doc_id, g.name as glossary_name
     FROM translation_glossary_terms t
     INNER JOIN translation_glossaries g ON g.id = t.glossary_id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
@@ -164,7 +191,7 @@ export function upsertTranslationGlossaryTerm(payload: TranslationGlossaryTermPa
     if (existing) {
       run(
         `UPDATE translation_glossary_terms
-         SET glossary_id = ?, source_term = ?, target_term = ?, note = ?, enabled = ?, case_sensitive = ?, updated_at = ?
+         SET glossary_id = ?, source_term = ?, target_term = ?, note = ?, enabled = ?, case_sensitive = ?, origin = 'manual', updated_at = ?
          WHERE id = ?`,
         [glossary.id, sourceTerm, targetTerm, note, enabled, caseSensitive, now, id],
       )
@@ -181,7 +208,7 @@ export function upsertTranslationGlossaryTerm(payload: TranslationGlossaryTermPa
   saveDatabase()
   return requireQueryResult(
     queryOne<TranslationGlossaryTerm>(
-      `SELECT t.*, g.scope, g.project_id, g.name as glossary_name
+      `SELECT t.*, g.scope, g.project_id, g.doc_id, g.name as glossary_name
        FROM translation_glossary_terms t
        INNER JOIN translation_glossaries g ON g.id = t.glossary_id
        WHERE t.id = ?`,
@@ -202,34 +229,55 @@ export function deleteTranslationGlossaryTerm(id: string): boolean {
   return true
 }
 
-function getCandidateTerms(projectId?: string | null): TranslationGlossaryTerm[] {
-  ensureGlobalGlossary()
-  const safeProjectId = normalizeProjectId(projectId)
-  if (safeProjectId) {
-    ensureProjectGlossary(safeProjectId)
-    return queryAll<TranslationGlossaryTerm>(
-      `SELECT t.*, g.scope, g.project_id, g.name as glossary_name
-       FROM translation_glossary_terms t
-       INNER JOIN translation_glossaries g ON g.id = t.glossary_id
-       WHERE t.enabled = 1 AND (g.scope = 'global' OR g.project_id = ?)
-       ORDER BY CASE WHEN g.scope = 'project' THEN 0 ELSE 1 END, LENGTH(t.source_term) DESC`,
-      [safeProjectId],
-    )
-  }
+function getCandidateTerms(projectId?: string | null, docId?: string | null): TranslationGlossaryTerm[] {
   return queryAll<TranslationGlossaryTerm>(
-    `SELECT t.*, g.scope, g.project_id, g.name as glossary_name
+    `SELECT t.*, g.scope, g.project_id, g.doc_id, g.name as glossary_name
      FROM translation_glossary_terms t
      INNER JOIN translation_glossaries g ON g.id = t.glossary_id
-     WHERE t.enabled = 1 AND g.scope = 'global'
-     ORDER BY LENGTH(t.source_term) DESC`,
+     WHERE t.enabled = 1 AND (g.scope = 'global' OR g.project_id = ? OR g.doc_id = ?)
+     ORDER BY CASE WHEN g.scope = 'book' AND t.origin = 'manual' THEN 0
+                   WHEN g.scope = 'project' THEN 1 WHEN g.scope = 'global' THEN 2 ELSE 3 END,
+              LENGTH(t.source_term) DESC, t.source_term, t.id`,
+    [normalizeProjectId(projectId) || null, normalizeProjectId(docId) || null],
   )
+}
+
+export function savePreparedBookTerms(
+  docId: string, sourceHash: string, terms: Array<{ sourceTerm: string; targetTerm: string }>, projectId?: string | null,
+): number {
+  const glossary = ensureBookGlossary(docId)
+  const known = new Set([
+    ...getCandidateTerms(projectId, docId),
+    ...listTranslationGlossaryTerms({ scope: 'book', docId, includeDisabled: true }),
+  ].map((term) => normalizeTerm(term.source_term).toLowerCase()))
+  const now = nowIso()
+  let added = 0
+  transaction(() => {
+    for (const term of terms) {
+      const source = normalizeTerm(term.sourceTerm)
+      const target = normalizeTerm(term.targetTerm)
+      const key = source.toLowerCase()
+      if (!source || !target || known.has(key)) continue
+      run(
+        `INSERT INTO translation_glossary_terms (
+           id, glossary_id, source_term, target_term, origin, enabled, case_sensitive, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'ai', 1, 0, ?, ?)`,
+        [nanoid(), glossary.id, source, target, now, now],
+      )
+      known.add(key)
+      added += 1
+    }
+    run('UPDATE translation_glossaries SET prepared_source_hash = ?, updated_at = ? WHERE id = ?', [sourceHash, now, glossary.id])
+  })
+  scheduleDatabaseSave()
+  return added
 }
 
 export function getActiveTranslationGlossary(payload: ActiveTranslationGlossaryPayload = {}): ActiveTranslationGlossaryResult {
   const text = String(payload.text || '')
   const seen = new Set<string>()
   const matched: TranslationGlossaryTerm[] = []
-  for (const term of getCandidateTerms(payload.projectId)) {
+  for (const term of getCandidateTerms(payload.projectId, payload.docId)) {
     const key = term.case_sensitive ? term.source_term : term.source_term.toLowerCase()
     if (seen.has(key)) continue
     if (!termMatchesText(term, text)) continue
@@ -251,10 +299,11 @@ export function getActiveTranslationGlossary(payload: ActiveTranslationGlossaryP
   ])
   const promptBlock = matched.length
     ? [
-        '术语表优先译名（如语境明显不合适，可谨慎调整；同一原词在本次翻译中应保持一致）：',
+        '术语表译名。标为固定的术语请采用指定译名，其他术语在同一语境中保持统一：',
         ...matched.map((term) => {
           const note = String(term.note || '').trim()
-          return `${term.source_term} => ${term.target_term}${note ? `；${note}` : ''}`
+          const fixed = term.scope === 'book' && term.origin !== 'ai' ? '（固定）' : ''
+          return `${term.source_term} => ${term.target_term}${fixed}${note ? `；${note}` : ''}`
         }),
       ].join('\n')
     : ''

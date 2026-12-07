@@ -9,7 +9,7 @@ import type { BatchQueueResumeSummary } from './batch-processor'
 import { getPdfPageCountFast } from './pdf-info'
 import { isSearchIndexReindexQueuedInMemory, isSearchIndexUsableForDocument, markSearchIndexStaleForDocuments } from './semantic-search'
 import { emitBackgroundTaskStatus } from './background-tasks'
-import { inspectManagedDeleteTarget } from './managed-path-boundary'
+import { inspectManagedDeleteTarget, isImportStorageReserved } from './managed-path-boundary'
 import { beginStartupPhase, logStartupTimingSummary, markStartupEvent, recordStartupPhaseSpan } from './startup-timing'
 
 import { nanoid } from 'nanoid'
@@ -783,7 +783,7 @@ async function removeOrphanStorageDirs(): Promise<number> {
   for (const entry of entries) {
     if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name.startsWith('.')) continue
     if (RESERVED_STORAGE_DIR_NAMES.has(entry.name)) continue
-    if (knownDocIds.has(entry.name)) continue
+    if (knownDocIds.has(entry.name) || isImportStorageReserved(entry.name)) continue
     if (removed >= ORPHAN_STORAGE_CLEANUP_MAX_PER_STARTUP) {
       console.log(`[Startup Recovery] Orphan storage cleanup capped at ${ORPHAN_STORAGE_CLEANUP_MAX_PER_STARTUP} dirs for this startup`)
       break
@@ -799,6 +799,8 @@ async function removeOrphanStorageDirs(): Promise<number> {
       console.warn(`[Startup Recovery] Skipped unsafe orphan cleanup for ${entry.name}: ${decision.reason || 'unknown-reason'}`)
       continue
     }
+    // Imports can commit while directory enumeration or earlier removals are in progress.
+    if (isImportStorageReserved(entry.name) || queryOne('SELECT 1 FROM documents WHERE id = ?', [entry.name])) continue
     await rm(decision.canonicalTarget, { recursive: true, force: true })
     removed += 1
     scanned += 1

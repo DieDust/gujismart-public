@@ -525,6 +525,18 @@ export interface ImportFolderPlacementOptions {
   directorySourceIds?: string[]
 }
 
+export interface LibraryFolderRecoveryPreview {
+  id: string
+  rootName: string
+  scannedFiles: number
+  additions: number
+  alreadyAssigned: number
+  unmatchedFiles: number
+  ambiguousFiles: number
+  unreadableFiles: number
+  examples: Array<{ docId: string; title: string; folderPath: string[] }>
+}
+
 export interface LibraryImportQueueJobSnapshotV1 {
   id: number
   libraryProjectId?: string
@@ -671,6 +683,11 @@ export interface McpWriteCodexResult {
   message: string
 }
 
+export interface PaddleOcrTokenModelUsage {
+  model: string
+  pages: number
+}
+
 export interface PaddleOcrTokenPoolEntry {
   id: string
   label: string
@@ -678,6 +695,7 @@ export interface PaddleOcrTokenPoolEntry {
   enabled: boolean
   primary: boolean
   status: PaddleOcrTokenRuntimeStatus
+  todayUsage: PaddleOcrTokenModelUsage[]
   unavailableUntil?: string
   lastError?: string
 }
@@ -687,6 +705,7 @@ export interface PaddleOcrTokenPoolState {
   activeTokenId: string | null
   configuredCount: number
   enabledCount: number
+  usageDay: string
 }
 export type OcrProfile = 'general' | 'guji_print_vertical'
 export type OcrSecondPass = 'none' | 'local_segmentation' | 'cloud_column_ocr'
@@ -1194,7 +1213,7 @@ export interface PdfTextLayerPageAnalysis {
   invalidUnicodeRatio: number
   replacementCharacterRatio: number
   coordinateCoverage: number
-  imageObjectCount: number
+  imageObjectCount: number | null
   reasons: string[]
   layoutBlocks: OcrRecognizeLayoutBlock[]
 }
@@ -1787,6 +1806,7 @@ export interface PageTranslationRequest {
   glossaryProjectId?: string | null
   style?: TranslationStyle
   force?: boolean
+  missingOnly?: boolean
   unitIds?: string[]
   priority?: ReaderTranslationPriority
   documentTitle?: string
@@ -1943,6 +1963,7 @@ export interface ReaderTranslationPayload {
 export interface ReaderTranslationOptions {
   priority?: ReaderTranslationPriority
   force?: boolean
+  missingOnly?: boolean
 }
 
 export interface MetadataReclassificationProgressEvent {
@@ -2648,7 +2669,7 @@ export interface DocumentExportBatchResult {
   errors: DocumentExportBatchError[]
 }
 
-export type TranslationGlossaryScope = 'global' | 'project'
+export type TranslationGlossaryScope = 'global' | 'project' | 'book'
 
 export interface TranslationGlossaryTerm {
   id: string
@@ -2662,6 +2683,8 @@ export interface TranslationGlossaryTerm {
   updated_at: string
   scope?: TranslationGlossaryScope
   project_id?: string | null
+  doc_id?: string | null
+  origin?: 'manual' | 'ai'
   glossary_name?: string
 }
 
@@ -2669,6 +2692,7 @@ export interface TranslationGlossaryTermPayload {
   id?: string
   scope?: TranslationGlossaryScope
   projectId?: string | null
+  docId?: string | null
   glossaryId?: string
   sourceTerm?: string
   targetTerm?: string
@@ -2680,6 +2704,7 @@ export interface TranslationGlossaryTermPayload {
 export interface TranslationGlossaryListOptions {
   scope?: TranslationGlossaryScope | 'all'
   projectId?: string | null
+  docId?: string | null
   search?: string
   includeDisabled?: boolean
 }
@@ -2687,6 +2712,12 @@ export interface TranslationGlossaryListOptions {
 export interface ActiveTranslationGlossaryPayload {
   text?: string
   projectId?: string | null
+  docId?: string | null
+}
+
+export interface BookGlossaryPreparationResult {
+  added: number
+  reused: boolean
 }
 
 export interface ActiveTranslationGlossaryResult {
@@ -3613,6 +3644,8 @@ export interface AiTaskOptions {
   parallelSegments?: boolean
   segmentCount?: number
   glossaryProjectId?: string | null
+  glossaryDocId?: string | null
+  translationGlossaryHint?: string
   translationStyle?: TranslationStyle
   documentTitle?: string
   pageContextBefore?: string
@@ -3630,6 +3663,7 @@ export type AiEvidenceIntent = 'question' | 'find' | 'draft'
 
 export interface AiQuestionOptions {
   limit?: number
+  translationScope?: TranslationSearchScope
   sessionId?: string | null
   sessionTitle?: string
   requestId?: string

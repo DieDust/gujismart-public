@@ -37,6 +37,7 @@ import { getErrorMessage } from '@shared/errors'
 import { getPdfFileInfo, renderPdfFilePageToImage } from '../utils/pdf'
 import { ensurePdfPageImagesForOcr as ensureOcrPageImages } from '../utils/ocrPageImages'
 import LibraryOrganizerModal from '../components/LibraryOrganizerModal'
+import LibraryFolderRecoveryModal from '../components/LibraryFolderRecoveryModal'
 
 const { Sider, Content } = Layout
 const { Title, Text } = Typography
@@ -397,6 +398,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   const [dropTarget, setDropTarget] = useState<{ id: string; position: FolderDropPosition } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [organizerOpen, setOrganizerOpen] = useState(false)
+  const [folderRecoveryOpen, setFolderRecoveryOpen] = useState(false)
   const [openingDisk, setOpeningDisk] = useState(false)
   const [editingFolder, setEditingFolder] = useState<FolderOverviewItem | null>(null)
   const [editorName, setEditorName] = useState('')
@@ -2023,6 +2025,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
               <Button icon={<HddOutlined />} loading={openingDisk} onClick={() => void openDiskFolder()}>在磁盘打开</Button>
             ) : null}
             <Button icon={<PartitionOutlined />} onClick={() => setOrganizerOpen(true)}>文献整理</Button>
+            <Button icon={<ImportOutlined />} onClick={() => setFolderRecoveryOpen(true)}>恢复导入目录</Button>
             <Button type="primary" icon={<FolderAddOutlined />} onClick={() => openCreateFolder(selectedFolder?.id || null)}>新建文件夹</Button>
           </Space>
         </div>
@@ -2119,6 +2122,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
           onClose={() => setOrganizerOpen(false)}
         />
       ) : null}
+      {folderRecoveryOpen ? <LibraryFolderRecoveryModal onClose={() => setFolderRecoveryOpen(false)} /> : null}
       <Modal
         title={editingFolder ? '重命名文件夹' : '新建文件夹'}
         open={editorOpen}

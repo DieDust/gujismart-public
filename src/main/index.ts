@@ -12,6 +12,7 @@ import { fileCapabilityService } from './file-capabilities'
 import { importSelectionService } from './import-selections'
 import { shutdownHealthReportWorkers } from './health-report-worker-client'
 import { shutdownSearchIndexWorkers } from './search-index-worker-client'
+import { stopBackgroundSearchIndex, wakePendingSearchIndex } from './semantic-search'
 import { shutdownSearchExportQueryWorkers } from './search-export-query-worker-client'
 import { shutdownDatabaseDiagnosticsWorkers } from './database-diagnostics-worker-client'
 import { startLibraryFileSync, stopLibraryFileSync } from './library-file-sync'
@@ -439,6 +440,7 @@ async function shutdownApplicationRuntime(): Promise<void> {
     await shutdownPdfAssetRuntime().catch((error) => {
       console.warn('[Main] Failed to shutdown PDF asset runtime cleanly', error)
     })
+    stopBackgroundSearchIndex()
     await Promise.allSettled([
       shutdownDatabaseDiagnosticsWorkers(),
       shutdownHealthReportWorkers(),
@@ -579,6 +581,7 @@ if (mcpLaunch.isMcp) {
         createWindow()
       })
       startLibraryFileSync()
+      wakePendingSearchIndex(2_000)
       logStartupTimingSummary('after-createWindow')
       // Delay allow-list preload further: reading every document file_path from SQLite
       // then statting/canonicalizing them causes open-path disk pressure on large libraries.

@@ -39,6 +39,10 @@ writeFileSync(databaseStubPath, `
     return key && settings.has(key) ? { value: settings.get(key) } : null
   }
   exports.run = () => ({ changes: 1 })
+  exports.usageWrites = []
+  exports.runAsync = async (sql, params) => {
+    if (sql.startsWith('INSERT INTO paddle_ocr_daily_usage ')) exports.usageWrites.push(params)
+  }
   exports.getDataDir = () => ${JSON.stringify(tempRoot)}
 `)
 
@@ -55,7 +59,9 @@ writeFileSync(settingsSecurityStubPath, `
 
 writeFileSync(entryPath, `
   const ocr = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'ocr.ts'))})
-  module.exports = { ocr }
+  const progress = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'paddle-pdf-progress.ts'))})
+  const { usageWrites } = require(${JSON.stringify(databaseStubPath)})
+  module.exports = { ocr, usageWrites, progress }
 `)
 
 async function buildBundle() {
@@ -414,7 +420,8 @@ async function withFastPollTimers(fn) {
   }
 }
 
-async function runResumeScenario(ocr, pdfPath) {
+async function runResumeScenario(ocr, pdfPath, usageWrites) {
+  const initialWriteCount = usageWrites.length
   const uploads = installMockAsyncFetch()
   const progressEvents = []
 
@@ -436,6 +443,8 @@ async function runResumeScenario(ocr, pdfPath) {
 
   assert.strictEqual(results.length, 2)
   assert.deepStrictEqual(results.map((result) => result && result.markdown), ['page 3', 'page 5'])
+  assert.deepStrictEqual(usageWrites.slice(initialWriteCount).map(([, , , pages]) => pages), [5],
+    'usage must include every page returned by the server when it ignores the requested ranges')
   assert.strictEqual(uploads.length, 1)
   assert.strictEqual(uploads[0].pageCount, 5)
   assert.deepStrictEqual(uploads[0].sizes, [
@@ -454,6 +463,159 @@ async function runResumeScenario(ocr, pdfPath) {
   assert.ok(progressEvents.some((payload) => payload.chunkStartPage === 3 && payload.chunkEndPage === 5))
   assert.ok(progressEvents.some((payload) => payload.fullFileUpload === true && payload.uploadPageCount === 2))
   assert.ok(!progressEvents.some((payload) => payload.fallbackWholePdf === true))
+}
+
+async function runSubmissionSlotScenario(ocr, pdfPath, progress) {
+  const previousConcurrency = process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
+  process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = '2'
+  installMockAsyncFetch()
+  const mockFetch = global.fetch
+  let started = 0
+  let releaseFirstUpload
+  const firstUpload = new Promise((resolve) => { releaseFirstUpload = resolve })
+  global.fetch = async (url, request = {}) => {
+    if (request.method === 'POST' && ++started === 1) await firstUpload
+    return mockFetch(url, request)
+  }
+  const status = progress.createPaddlePdfProgress(2)
+  let observedUploadWait
+  const waiting = new Promise((resolve) => { observedUploadWait = resolve })
+  const events = []
+  const task = ocr.recognizePdfAsync(pdfPath, (event) => {
+    events.push(event)
+    status.update(event)
+    if (event.chunkIndex === 2 && event.pdfStage === 'waiting_upload_slot') observedUploadWait()
+  }, { targetPageNums: [1, 2], pageRangeChunkSize: 1, fallbackPageCount: 5 })
+  let deadline
+  try {
+    await Promise.race([
+      waiting,
+      task.then(() => { throw new Error('PDF finished before observing the second upload wait') }),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error('Upload wait was not reported')), 3000) }),
+    ])
+    assert.strictEqual(started, 1)
+    assert.ok(!events.some(({ chunkIndex, pdfStage }) => chunkIndex === 2 && pdfStage === 'uploading'))
+    const message = status.describe(Date.now() + 15_000).message
+    assert.ok(message.includes('第 1/2 片 正在上传'))
+    assert.ok(message.includes('第 2/2 片 等待上传通道'))
+    assert.ok(/\d+ 秒/.test(message))
+    releaseFirstUpload()
+    assert.strictEqual((await task).length, 2)
+    assert.ok(events.some(({ chunkIndex, pdfStage }) => chunkIndex === 2 && pdfStage === 'submitted'))
+    assert.strictEqual(progress.getPaddlePdfProviderStage({ status: 'waiting' }), 'queued')
+    assert.strictEqual(progress.getPaddlePdfProviderStage({ status: 'running', awaitingResultFile: true }), 'waiting_result')
+  } finally {
+    clearTimeout(deadline)
+    releaseFirstUpload()
+    await task.catch(() => {})
+    if (previousConcurrency === undefined) delete process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
+    else process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = previousConcurrency
+  }
+}
+
+async function runQueueBusyFairnessScenario(ocr, pdfPath) {
+  const previousConcurrency = process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
+  process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = '1'
+  const uploads = installMockAsyncFetch()
+  const mockFetch = global.fetch
+  const sendOrder = []
+  let rejectFirstAttempt = true
+  let reportRejection
+  let reportSecondAcceptance
+  let releaseSecondJob
+  const rejected = new Promise((resolve) => { reportRejection = resolve })
+  const secondAccepted = new Promise((resolve) => { reportSecondAcceptance = resolve })
+  const secondJob = new Promise((resolve) => { releaseSecondJob = resolve })
+  const controller = new AbortController()
+  global.fetch = async (url, request = {}) => {
+    if (request.method === 'POST') {
+      const requestedPage = request.body.get('pageRanges')
+      sendOrder.push(requestedPage)
+      if (requestedPage === '1' && rejectFirstAttempt) {
+        rejectFirstAttempt = false
+        return Response.json({ error_code: 10010, error_msg: '任务提交队列已满' }, { status: 400 })
+      }
+    }
+    if (String(url).endsWith('/api/v2/ocr/jobs/job-0')) await secondJob
+    return mockFetch(url, request)
+  }
+  const options = { fallbackPageCount: 5, signal: controller.signal }
+  const first = ocr.recognizePdfAsync(pdfPath, (event) => {
+    if (event.pdfStage === 'retrying_upload' && event.retryAt) reportRejection(event)
+  }, { ...options, targetPageNums: [1] })
+  const tasks = [first]
+  const deadlines = []
+  function withDeadline(promise, label, ms) {
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => { deadlines.push(setTimeout(() => reject(new Error(label)), ms)) }),
+    ])
+  }
+  try {
+    const event = await withDeadline(rejected, 'Did not receive the provider rejection', 4000)
+    assert.ok(event.errorMessage.includes('尚未受理'))
+    assert.strictEqual(uploads.length, 0, 'A rejected submission must not create an accepted job')
+    const secondEvents = []
+    const second = ocr.recognizePdfAsync(pdfPath, (item) => {
+      secondEvents.push(item)
+      if (item.pdfStage === 'submitted') reportSecondAcceptance()
+    }, { ...options, targetPageNums: [2] })
+    tasks.push(second)
+    await withDeadline(secondAccepted, 'The second document never acquired the released slot', 9000)
+    assert.ok(secondEvents.some((item) => String(item.errorMessage).includes('暂缓提交')))
+    assert.ok(!secondEvents.some((item) => String(item.errorMessage).includes('尚未受理')))
+    assert.deepStrictEqual(sendOrder, ['1', '2'])
+    await new Promise((resolve) => setTimeout(resolve, 850))
+    assert.deepStrictEqual(sendOrder, ['1', '2'], 'An accepted job must keep the slot while its status is queried')
+    releaseSecondJob()
+    const [firstResults, secondResults] = await Promise.all(tasks)
+    assert.deepStrictEqual(sendOrder, ['1', '2', '1'])
+    assert.strictEqual(uploads.length, 2)
+    assert.strictEqual(firstResults[0].markdown, 'page 1')
+    assert.strictEqual(secondResults[0].markdown, 'page 2')
+  } finally {
+    deadlines.forEach(clearTimeout)
+    controller.abort()
+    releaseSecondJob()
+    await Promise.allSettled(tasks)
+    if (previousConcurrency === undefined) delete process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
+    else process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = previousConcurrency
+  }
+}
+
+async function runSelectedPagePdfScenario(ocr, pdfPath) {
+  const uploads = installMockAsyncFetch()
+  const chunks = []
+  const results = await ocr.recognizePdfAsync(pdfPath, undefined, {
+    targetPageNums: [1, 22, 23],
+    fallbackPageCount: 30,
+    preferSelectedPagePdf: true,
+    onChunkComplete: (chunk) => { chunks.push(chunk) },
+  })
+  assert.strictEqual(uploads.length, 1)
+  assert.deepStrictEqual(uploads[0].sizes.map((page) => page.width), [201, 222, 223])
+  assert.deepStrictEqual(chunks[0].sourcePageIndexes, [0, 21, 22])
+  assert.strictEqual(chunks[0].totalPages, 30)
+  assert.strictEqual(results.length, 3)
+}
+
+async function runSubmissionReceiptAbortScenario(ocr, pdfPath) {
+  const controller = new AbortController()
+  let uploads = 0
+  global.fetch = async (_url, options) => {
+    uploads += 1
+    return {
+      json: () => new Promise((_, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+        setImmediate(() => controller.abort())
+      }),
+    }
+  }
+  await assert.rejects(
+    ocr.recognizePdfAsync(pdfPath, undefined, { fallbackPageCount: 5, signal: controller.signal }),
+    { name: 'AbortError' },
+  )
+  assert.strictEqual(uploads, 1)
 }
 
 async function runRegressingProgressScenario(ocr, pdfPath) {
@@ -746,7 +908,8 @@ async function runPersistentMiddleChunkFailureScenario(ocr, pdfPath) {
   )
 }
 
-async function runTokenFailoverChunkResumeScenario(ocr, pdfPath) {
+async function runTokenFailoverChunkResumeScenario(ocr, pdfPath, usageWrites) {
+  const initialWriteCount = usageWrites.length
   const { uploads, submissionTokens } = installTokenFailoverFetch()
   const chunks = []
   const results = await ocr.recognizePdfAsync(pdfPath, undefined, {
@@ -766,9 +929,18 @@ async function runTokenFailoverChunkResumeScenario(ocr, pdfPath) {
   assert.deepStrictEqual(submissionTokens, ['test-token', 'test-token', 'backup-token', 'backup-token'])
   assert.deepStrictEqual(chunks.map((chunk) => chunk.pageCount), [100, 100, 5])
   assert.deepStrictEqual(chunks.map((chunk) => chunk.sourcePageIndexes[0]), [0, 100, 200])
+  const usage = usageWrites.slice(initialWriteCount)
+  assert.deepStrictEqual(usage.map(([, , model, pages]) => [model, pages]), [
+    ['PaddleOCR-VL-1.6', 100],
+    ['PaddleOCR-VL-1.6', 100],
+    ['PaddleOCR-VL-1.6', 5],
+  ], 'only the accepted jobs should record usage after quota failover')
+  assert.notStrictEqual(usage[0][1], usage[1][1])
+  assert.strictEqual(usage[1][1], usage[2][1], 'results after failover must be attributed to the backup Token')
 }
 
-async function runPaddle18Scenario(ocr, pdfPath) {
+async function runPaddle18Scenario(ocr, pdfPath, usageWrites) {
+  const initialWriteCount = usageWrites.length
   const endpoint = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=', 'base64')
   const uploads = []
@@ -821,6 +993,10 @@ async function runPaddle18Scenario(ocr, pdfPath) {
   const image = await ocr.recognizeTraditional(`data:image/png;base64,${png.toString('base64')}`)
   const [pdf] = await ocr.recognizePdfAsync(pdfPath, undefined, { ocrOptions: { profile: 'guji_print_vertical' } })
   assert.deepStrictEqual(uploads, ['image', 'pdf'], 'rate limits and temporarily unavailable result files must keep the accepted job')
+  assert.deepStrictEqual(usageWrites.slice(initialWriteCount).map(([, , model, pages]) => [model, pages]), [
+    ['PaddleOCR-VL-1.8', 1],
+    ['PaddleOCR-VL-1.8', 1],
+  ], 'one image and one PDF page must be counted once each despite recoverable errors')
   for (const result of [image, pdf]) {
     assert.strictEqual(result.page_width, 200)
     assert.strictEqual(result.page_height, 300)
@@ -835,14 +1011,20 @@ async function run() {
   const largePdfPath = join(tempRoot, 'large-source.pdf')
   const failoverPdfPath = join(tempRoot, 'failover-source.pdf')
   const paddle18PdfPath = join(tempRoot, 'paddle-18-source.pdf')
+  const mixedPdfPath = join(tempRoot, 'mixed-source.pdf')
   await createTestPdf(pdfPath)
   await createTestPdf(largePdfPath, 1001)
   await createTestPdf(failoverPdfPath, 205)
   await createTestPdf(paddle18PdfPath, 1)
+  await createTestPdf(mixedPdfPath, 30)
   await buildBundle()
-  const { ocr } = require(bundlePath)
-  await runPaddle18Scenario(ocr, paddle18PdfPath)
-  await runResumeScenario(ocr, pdfPath)
+  const { ocr, usageWrites, progress } = require(bundlePath)
+  await runSubmissionSlotScenario(ocr, pdfPath, progress)
+  await runQueueBusyFairnessScenario(ocr, pdfPath)
+  await runSelectedPagePdfScenario(ocr, mixedPdfPath)
+  await runSubmissionReceiptAbortScenario(ocr, pdfPath)
+  await runPaddle18Scenario(ocr, paddle18PdfPath, usageWrites)
+  await runResumeScenario(ocr, pdfPath, usageWrites)
   await runRegressingProgressScenario(ocr, pdfPath)
   await runSlowTailReuseScenario(ocr, pdfPath)
   await runSlowTailReuseScenario(ocr, pdfPath, true)
@@ -852,7 +1034,7 @@ async function run() {
   await runWholePdfFallbackWhenLoadFailsScenario(ocr, pdfPath)
   await runPersistentMiddleChunkFailureScenario(ocr, failoverPdfPath)
   await runIncompleteChunkRetryScenario(ocr, pdfPath)
-  await runTokenFailoverChunkResumeScenario(ocr, failoverPdfPath)
+  await runTokenFailoverChunkResumeScenario(ocr, failoverPdfPath, usageWrites)
   await runEmptyTargetScenario(ocr, pdfPath)
   console.log('OCR PDF resume regression passed')
 }

@@ -12,6 +12,7 @@ import {
   HISTORY_CITATION_STYLE,
 } from '../shared/history-citation'
 import { setPayloadDataDir } from './page-payload-files'
+import { ensureSearchIndexDirtyPages } from './search-index-dirty-pages'
 import { withStartupPhaseSync } from './startup-timing'
 import {
   isDatabaseDiagnosticsWorkerAvailable,
@@ -824,11 +825,21 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS paddle_ocr_daily_usage (
+  usage_day TEXT NOT NULL,
+  token_key TEXT NOT NULL,
+  model TEXT NOT NULL,
+  pages INTEGER NOT NULL CHECK (pages > 0),
+  PRIMARY KEY (usage_day, token_key, model)
+);
+
 CREATE TABLE IF NOT EXISTS translation_glossaries (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   scope TEXT NOT NULL DEFAULT 'global',
   project_id TEXT,
+  doc_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+  prepared_source_hash TEXT,
   created_at TEXT,
   updated_at TEXT,
   FOREIGN KEY (project_id) REFERENCES research_projects(id) ON DELETE CASCADE
@@ -840,6 +851,7 @@ CREATE TABLE IF NOT EXISTS translation_glossary_terms (
   source_term TEXT NOT NULL,
   target_term TEXT NOT NULL,
   note TEXT DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'manual',
   enabled INTEGER DEFAULT 1,
   case_sensitive INTEGER DEFAULT 0,
   created_at TEXT,
@@ -2504,6 +2516,7 @@ function migrateExistingSchema(sqlite: NativeDatabase): void {
   addColumnIfMissing(sqlite, 'pages', 'ocr_page_label INTEGER', 'ocr_page_label')
   ensureSearchGenerationTriggers(sqlite)
   ensureCorpusContentGeneration(sqlite)
+  ensureSearchIndexDirtyPages(sqlite)
 
   addColumnIfMissing(sqlite, 'documents', 'is_favorite INTEGER DEFAULT 0', 'is_favorite')
   addColumnIfMissing(sqlite, 'documents', 'favorite_at TEXT', 'favorite_at')
@@ -2813,6 +2826,10 @@ function migrateExistingSchema(sqlite: NativeDatabase): void {
       FOREIGN KEY (glossary_id) REFERENCES translation_glossaries(id) ON DELETE CASCADE
     );
   `)
+  addColumnIfMissing(sqlite, 'translation_glossaries', 'doc_id TEXT REFERENCES documents(id) ON DELETE CASCADE', 'doc_id')
+  addColumnIfMissing(sqlite, 'translation_glossaries', 'prepared_source_hash TEXT', 'prepared_source_hash')
+  addColumnIfMissing(sqlite, 'translation_glossary_terms', "origin TEXT NOT NULL DEFAULT 'manual'", 'origin')
+  sqlite.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_translation_book_glossary ON translation_glossaries(doc_id) WHERE doc_id IS NOT NULL')
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS ai_chat_sessions (
       id TEXT PRIMARY KEY,

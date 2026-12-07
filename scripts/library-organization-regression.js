@@ -2,7 +2,7 @@ const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { createServer } = require('node:http')
-const { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } = require('node:fs/promises')
+const { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { basename, dirname, join, resolve } = require('node:path')
 const { createInterface } = require('node:readline')
@@ -19,9 +19,10 @@ function librarySnapshot(data) {
   try {
     const docs = db.prepare('SELECT id, file_path, page_count FROM documents ORDER BY id').all()
     const pages = db.prepare('SELECT id, doc_id, page_num, proof_status, proofed_text, proofed_text_ref FROM pages ORDER BY id').all()
+    const folders = db.prepare('SELECT id, name, parent_id, library_project_id FROM folders').all()
     const proofs = pages.filter((page) => page.proofed_text || page.proofed_text_ref)
     return {
-      docs, pages, proofs,
+      docs, pages, proofs, folders,
       hash: createHash('sha256').update(JSON.stringify({ docs, pages })).digest('hex'),
     }
   } finally {
@@ -73,8 +74,8 @@ function launchMcp(dataDir, token) {
 }
 
 async function importTree(app, window, source, projectId) {
-  await app.evaluate(({ dialog }, path) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: Array.isArray(paths) ? paths : [paths] })
   }, source)
   return window.evaluate(async (projectId) => {
     const selection = await window.api.selectImportSources()
@@ -110,6 +111,65 @@ async function diskFolder(app, window, folderId) {
   return app.evaluate(() => globalThis.lastOpenedTestFolder)
 }
 
+async function recoveryPreview(app, window, directory) {
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+  }, directory)
+  return window.evaluate(() => window.api.previewLibraryFolderRecovery())
+}
+
+async function verifyRecoveryFromFlatImport(app, window, fixtureRoot, projectId) {
+  const root = join(fixtureRoot, '原有资料目录')
+  const paths = {
+    qing: join(root, '清代', '卷一', '同名.txt'),
+    republic: join(root, '民国', '卷二', '同名.txt'),
+    different: join(root, '尚未导入', '同名.txt'),
+    duplicate: join(root, '副本一', '副本.txt'),
+    secondDuplicate: join(root, '副本二', '副本.txt'),
+  }
+  const texts = { qing: 'The Qing source.', republic: 'The later text.', different: 'The other text.', duplicate: 'Two matching files.' }
+  await Promise.all(Object.values(paths).map((path) => mkdir(dirname(path), { recursive: true })))
+  await Promise.all(Object.entries(paths).map(([key, path]) => writeFile(path, texts[key] || texts.duplicate, 'utf8')))
+  const [qing, republic] = await importTree(app, window, [paths.qing, paths.republic, paths.duplicate], projectId)
+  const oldFolder = await window.evaluate(async (docId) => {
+    const folder = await window.api.createFolder({ name: '已有分类' })
+    await window.api.addDocumentsToFolder([docId], folder.id)
+    return folder.id
+  }, qing.id)
+
+  const first = await recoveryPreview(app, window, root)
+  assert.equal(first.scannedFiles, 5)
+  assert.equal(first.additions, 2)
+  assert.equal(first.unmatchedFiles, 1)
+  assert.equal(first.ambiguousFiles, 2)
+  assert.deepEqual(first.examples.find(({ docId }) => docId === qing.id).folderPath, ['原有资料目录', '清代', '卷一'])
+  assert.deepEqual(first.examples.find(({ docId }) => docId === republic.id).folderPath, ['原有资料目录', '民国', '卷二'])
+  assert.ok(!(await window.evaluate(() => window.api.listFolders())).some(({ name }) => name === '原有资料目录'))
+  await writeFile(paths.qing, 'Modified after preview.', 'utf8')
+  await assert.rejects(window.evaluate((id) => window.api.applyLibraryFolderRecovery(id), first.id), /原目录有文件发生了更改/)
+  assert.ok(!(await window.evaluate(() => window.api.listFolders())).some(({ name }) => name === '原有资料目录'))
+  await writeFile(paths.qing, texts.qing, 'utf8')
+
+  const fresh = await recoveryPreview(app, window, root)
+  assert.equal((await window.evaluate((id) => window.api.applyLibraryFolderRecovery(id), fresh.id)).applied, 2)
+  const oldMembers = await window.evaluate((id) => window.api.getFolderDocuments(id), oldFolder)
+  assert.ok(oldMembers.some(({ id }) => id === qing.id))
+  const folders = await window.evaluate(() => window.api.listFolders())
+  const restored = folders.find(({ name }) => name === '原有资料目录')
+  const era = folders.find(({ parent_id, name }) => parent_id === restored.id && name === '清代')
+  const nested = folders.find(({ parent_id, name }) => parent_id === era.id && name === '卷一')
+  const files = await window.evaluate((id) => window.api.getFolderDocuments(id), nested.id)
+  assert.deepEqual(files.map(({ id }) => id), [qing.id])
+  const disk = await diskFolder(app, window, nested.id)
+  assert.equal(await readFile(join(disk, '同名.txt'), 'utf8'), texts.qing)
+  assert.equal(await readFile(paths.qing, 'utf8'), texts.qing)
+  assert.equal(await readFile(paths.republic, 'utf8'), texts.republic)
+  const again = await recoveryPreview(app, window, root)
+  assert.equal(again.alreadyAssigned, 2)
+  assert.equal(again.additions, 0)
+  console.log('History recovery: exact hashes, nested placements, old classification and files preserved, ambiguous copies skipped, changed source rejected, and second scan is idempotent.')
+}
+
 async function askStreamingDraft(window, docId) {
   return window.evaluate(async ({ docId, query }) => {
     const requestId = 'organizer-draft-' + Date.now()
@@ -136,7 +196,7 @@ async function listenForAi() {
     for await (const part of request) raw += part
     const payload = JSON.parse(raw)
     const messages = payload.messages.map(({ content }) => content)
-    calls.push({ stream: payload.stream === true, messages })
+    calls.push({ stream: payload.stream === true, messages, model: payload.model })
     if (payload.stream) {
       response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
       response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '书院设学讲授。' } }] }) + '\n\n')
@@ -156,8 +216,25 @@ async function listenForAi() {
   return { server, calls, baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1' }
 }
 
-async function verifyOldLibrary(app, window, old) {
+async function verifyOldLibrary(app, window, old, root, dataDir) {
   assert.ok(old.docs.length > 0 && old.proofs.length > 0)
+  assert.ok((await window.evaluate(() => window.api.listFolders())).every((folder) => old.folders.some(({ id }) => id === folder.id)))
+  const oldNested = old.folders.find(({ parent_id }) => parent_id)
+  if (oldNested) {
+    const projectKey = createHash('sha256').update(oldNested.library_project_id).digest('hex').slice(0, 12)
+    const expectedFolder = oldNested.name
+    let projected = false
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const manifest = await readFile(join(dataDir, '.library-file-sync', `${projectKey}.json`), 'utf8').then(JSON.parse).catch(() => null)
+      const match = manifest?.directories.find(({ path }) => path.split('/').length >= 3 && path.split('/').at(-1) === expectedFolder)
+      if (match && await stat(join(dataDir, '文献目录', ...match.path.split('/'))).then((info) => info.isDirectory()).catch(() => false)) {
+        projected = true
+        break
+      }
+      await new Promise((done) => setTimeout(done, 200))
+    }
+    assert.ok(projected, 'Existing nested folders must be copied to the disk view automatically when the new app starts')
+  }
   const docWithProof = old.proofs[0]
   const doc = old.docs.find(({ id }) => id === docWithProof.doc_id)
   const result = await window.evaluate(async ({ docId, pageNum }) => {
@@ -184,6 +261,13 @@ async function verifyOldLibrary(app, window, old) {
   assert.equal(basename(renamed), '旧版文献验收改名')
   assert.equal(createHash('sha256').update(await readFile(join(renamed, basename(original)))).digest('hex'), originalHash)
   assert.equal(createHash('sha256').update(await readFile(original)).digest('hex'), originalHash)
+  const fixtureDir = join(root, '旧文献目录验收', '第一层', '第二层')
+  await mkdir(fixtureDir, { recursive: true })
+  await copyFile(original, join(fixtureDir, basename(original)))
+  const exact = await recoveryPreview(app, window, join(root, '旧文献目录验收'))
+  assert.equal(exact.additions, 1, 'The selected PDF must match the old library record through its stored fingerprint')
+  assert.equal(exact.examples[0].docId, localPdf.id)
+  assert.equal((await window.evaluate((id) => window.api.applyLibraryFolderRecovery(id), exact.id)).applied, 1)
   console.log('Existing library: ' + old.docs.length + ' documents, ' + old.pages.length + ' pages, ' + old.proofs.length + ' saved proofs; original PDF and app proof read passed.')
 }
 
@@ -314,7 +398,7 @@ async function run() {
         return ''
       }
     })
-    if (old) await verifyOldLibrary(app, window, old)
+    if (old) await verifyOldLibrary(app, window, old, root, dataDir)
     const project = await window.evaluate(async (isolated) => {
       if (!isolated) return window.api.getActiveLibraryProject()
       const test = await window.api.createLibraryProject({ name: '隔离的整理测试' })
@@ -407,6 +491,7 @@ async function run() {
     await mcp.close()
     mcp = null
     console.log('Recursive import, intact originals, disk rename/move, regex preview, and authorized MCP review: passed.')
+    await verifyRecoveryFromFlatImport(app, window, root, project.id)
 
     await window.evaluate((id) => window.api.reindexDocumentSearch(id), qingDoc.id)
     if (process.env.GUJISMART_ORGANIZER_TEST_LIVE_OCR === '1') {
@@ -414,10 +499,8 @@ async function run() {
     }
     if (process.env.GUJISMART_ORGANIZER_TEST_LIVE_AI === '1') {
       const config = await window.evaluate(async () => {
-        let state = await window.api.listLlmProviderProfiles()
-        const ready = state.profiles.find(({ credential }) => credential?.configured)
-        if (!state.current.credential?.configured && ready) state = await window.api.switchLlmProviderProfile(ready.id)
-        return { configured: state.current.credential?.configured, state: state.current.credential?.state }
+        const { current } = await window.api.listLlmProviderProfiles()
+        return { configured: current.credential?.configured, state: current.credential?.state, model: current.model }
       })
       assert.equal(config.configured, true, 'the isolated test profile needs a configured model credential (' + config.state + ')')
       const live = await window.evaluate((payload) => window.api.previewLibraryOrganization(payload), {
@@ -427,7 +510,7 @@ async function run() {
       assert.ok(live.draft?.changes.length, 'the configured model must return a usable preview')
       const draft = await askStreamingDraft(window, qingDoc.id)
       assert.ok(draft?.answer?.trim() && draft.sources.some(({ doc_id, page_num }) => doc_id === qingDoc.id && page_num === 1))
-      console.log('Configured live AI provider: organization and a source-grounded streaming draft passed.')
+      console.log(`Current live AI (${config.model}): organization and a source-grounded streaming draft passed.`)
     }
 
     mock = await listenForAi()
@@ -445,6 +528,7 @@ async function run() {
       rules: [], useAi: true, prompt: '用一个合适的标签说明材料类型',
     })
     assert.deepEqual(ai.draft.changes[0].tags, ['典籍来源'])
+    assert.equal(mock.calls[0]?.model, 'integration-model')
     const draft = await askStreamingDraft(window, qingDoc.id)
     assert.match(draft.answer, /书院设学讲授/)
     assert.match(draft.answer, /第 1 页/)

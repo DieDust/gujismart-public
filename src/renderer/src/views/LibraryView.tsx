@@ -744,12 +744,12 @@ function getFacsimileExportOptions(format: DocumentExportFormat): DocumentExport
 
 interface LibraryViewProps {
   onSelectDoc?: (target: OpenDocumentTarget) => void
-  initialFilter?: LibraryFilter
   initialFocusSection?: 'tags' | 'folders' | 'smart'
   importRequest?: number
   droppedImportRequest?: { id: number; selection: ImportSelection; folderId?: string | null } | null
   onDroppedImportHandled?: (requestId: number) => void
   onOpenLibraryAi?: (payload?: LibraryAiOpenPayload) => void
+  onAiContextChange?: (context: LibraryAiOpenPayload | null) => void
   libraryProjects?: LibraryProject[]
   activeLibraryProjectId?: string
   onLibraryProjectsChanged?: () => void
@@ -760,6 +760,38 @@ interface SidebarLayoutState {
   width: number
   heights: { smart: number; folder: number; tag: number }
   collapsed: { smart: boolean; folder: boolean; tag: boolean }
+}
+
+const DEFAULT_SIDEBAR_LAYOUT: SidebarLayoutState = {
+  width: 250,
+  heights: { smart: 24, folder: 30, tag: 46 },
+  collapsed: { smart: false, folder: false, tag: false },
+}
+
+function loadSidebarLayout(): SidebarLayoutState {
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_SIDEBAR_LAYOUT_KEY)
+    if (!raw) return DEFAULT_SIDEBAR_LAYOUT
+
+    const layout = JSON.parse(raw) as Partial<SidebarLayoutState> | null
+    const width = layout?.width ?? DEFAULT_SIDEBAR_LAYOUT.width
+    const getWeight = (section: keyof SidebarLayoutState['heights']) => {
+      const weight = layout?.heights?.[section] ?? DEFAULT_SIDEBAR_LAYOUT.heights[section]
+      return Number.isFinite(weight) && weight > 0 ? weight : DEFAULT_SIDEBAR_LAYOUT.heights[section]
+    }
+    return {
+      width: Number.isFinite(width) ? Math.max(220, Math.min(420, width)) : DEFAULT_SIDEBAR_LAYOUT.width,
+      heights: { smart: getWeight('smart'), folder: getWeight('folder'), tag: getWeight('tag') },
+      collapsed: {
+        smart: layout?.collapsed?.smart === true,
+        folder: layout?.collapsed?.folder === true,
+        tag: layout?.collapsed?.tag === true,
+      },
+    }
+  } catch (error) {
+    console.warn('[LibraryView] Failed to restore sidebar layout', error)
+    return DEFAULT_SIDEBAR_LAYOUT
+  }
 }
 
 interface DragSourceItem {
@@ -1312,6 +1344,9 @@ function getPdfAssetTagMeta(doc: DocumentItem): { text: string; color: string; t
     return { text: '有原文', color: 'green', title: '软件目录中保留了 PDF 原文件或可用原图' }
   }
   if (state === 'text_only') {
+    if (Number(doc.page_count || 0) === 0) {
+      return { text: '原文缺失', color: 'orange', title: '可在文献菜单选择「补回原文」并选取原 PDF' }
+    }
     return { text: '仅文本', color: 'orange', title: '本地 PDF 原文件或页图不可读，可从原件仓库一键补回，或右键手动选择 PDF' }
   }
   return {
@@ -1438,7 +1473,8 @@ function getOcrProgressText(info: OcrProgressInfo): string {
   }
 
   if (info.phase === 'queued' || info.status === 'queued') {
-    return info.message || 'OCR 已排队'
+    const saved = info.completedPages && info.totalPages ? `已保存 ${info.completedPages}/${info.totalPages} 页 · ` : ''
+    return saved + (info.message || 'OCR 已排队')
   }
 
   if (info.phase === 'ai') {
@@ -1457,18 +1493,23 @@ function getOcrProgressText(info: OcrProgressInfo): string {
 
 function getOcrProgressPercent(info: OcrProgressInfo): number {
   if (info.completedPages !== undefined && (info.totalPages || 0) > 0) {
-    return Math.round((Number(info.completedPages) / Math.max(1, Number(info.totalPages))) * 100)
+    const total = Number(info.totalPages)
+    return info.completedPages >= total ? 100 : Math.min(99, Math.round((info.completedPages / total) * 100))
   }
   if (info.status === 'queued' || info.phase === 'queued') return 0
   return Math.round((Number(info.progress) || 0) * 100)
 }
 
 function renderOcrProgress(info?: OcrProgressInfo, onCancel?: (docId: string, event: MouseEvent<HTMLElement>) => void) {
-  if (!info) return null
+  if (!info || info.status === 'error') return null
   if (!(info.status === 'queued' || info.phase === 'queued' || shouldShowOcrProgress(info) || info.status === 'processing' || info.phase === 'ocr' || info.phase === 'saving')) {
     return null
   }
   const percent = Math.max(0, Math.min(100, getOcrProgressPercent(info)))
+  const progressText = getOcrProgressText(info)
+  const pageProgress = info.completedPages !== undefined && info.totalPages
+    ? `${info.completedPages}/${info.totalPages} 页`
+    : `${percent}%`
   const barColor = info.status === 'error' || info.aiStatus === 'error'
     ? '#ff4d4f'
     : info.canceled || info.phase === 'canceled' || info.status === 'canceled'
@@ -1497,9 +1538,9 @@ function renderOcrProgress(info?: OcrProgressInfo, onCancel?: (docId: string, ev
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, color: 'var(--gs-text-secondary)', fontSize: 12, lineHeight: 1.4 }}>
-        <span style={{ minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{getOcrProgressText(info)}</span>
+        <span title={progressText} style={{ minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{progressText}</span>
         <span style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <span>{percent}%</span>
+          <span>{pageProgress}</span>
           {canCancel ? (
             <Button
               size="small"
@@ -1508,7 +1549,7 @@ function renderOcrProgress(info?: OcrProgressInfo, onCancel?: (docId: string, ev
               style={{ height: 18, padding: 0, fontSize: 12, lineHeight: '18px' }}
               onClick={(event) => onCancel?.(info.docId, event)}
             >
-              {info.phase === 'saving' ? '停止等待' : '停止上传'}
+              停止 OCR
             </Button>
           ) : null}
         </span>
@@ -1745,13 +1786,14 @@ function isStaleOcrProgressForDocument(info: OcrProgressInfo | undefined, doc: D
 
 function buildFallbackOcrProgressInfo(doc: DocumentItem, previous?: OcrProgressInfo): OcrProgressInfo {
   const queued = doc.ocr_status === 'queued'
-  const totalPages = Number(previous?.totalPages || doc.page_count || 0) || undefined
+  const totalPages = Math.max(Number(previous?.totalPages || 0), Number(doc.actual_page_count || 0), Number(doc.page_count || 0)) || undefined
+  const completedPages = previous?.completedPages ?? doc.ocr_completed_page_count ?? undefined
   return {
     docId: doc.id,
     status: queued ? 'queued' : 'processing',
     phase: queued ? 'queued' : (previous?.phase === 'saving' ? 'saving' : 'ocr'),
     progress: Number(previous?.progress || 0),
-    completedPages: previous?.completedPages,
+    completedPages,
     totalPages,
     message: previous?.message || (queued
       ? 'OCR 已排队：等待前面文献让出识别通道'
@@ -1769,6 +1811,7 @@ function buildFallbackOcrProgressInfo(doc: DocumentItem, previous?: OcrProgressI
  */
 function resolveOcrProgressInfo(doc: DocumentItem, info?: OcrProgressInfo): OcrProgressInfo | undefined {
   if (info && !isStaleOcrProgressForDocument(info, doc) && shouldShowOcrProgress(info)) {
+    if (info.status === 'queued' && info.completedPages === undefined) return { ...info, ...buildFallbackOcrProgressInfo(doc, info) }
     return info
   }
   if (isDocumentOcrJobActive(doc)) {
@@ -2296,15 +2339,9 @@ function getFilterChipLabel(filter: LibraryFilter, folders: FolderItem[], tags: 
     else parts.push(`文件夹 / ${folders.find((item) => item.id === scopeFolderId)?.name || '未命名'}`)
   }
   const scopeTagIds = getFilterScopeTagIds(filter)
-  if (scopeTagIds.length > 0 && filter.type !== 'tag') {
+  if (scopeTagIds.length > 0) {
     const names = scopeTagIds.map((id) => tags.find((item) => item.id === id)?.name).filter(Boolean)
-    if (names.length > 0) parts.push(`标签 / ${names.join('、')}`)
-  }
-  if (filter.type === 'tag') {
-    const names = getActiveTagIds(filter)
-      .map((id) => tags.find((item) => item.id === id)?.name)
-      .filter(Boolean)
-    if (names.length > 0) parts.push(`标签 / ${names.join('、')}`)
+    parts.push(names.length > 0 ? `标签 / ${names.join('、')}` : '标签筛选')
   }
   if (filter.type === 'favorite') parts.push('星标')
   if (filter.type === 'readStatus') parts.push(`阅读 / ${READ_STATUS_MAP[(filter.value as ReadStatus) || 'unread']?.text || '未读'}`)
@@ -2319,6 +2356,7 @@ function getFilterChipLabel(filter: LibraryFilter, folders: FolderItem[], tags: 
   if (filter.type === 'healthUnknownType') parts.push('健康检查 / 待分类')
   if (filter.type === 'healthTitleCleanup') parts.push('健康检查 / 标题或类型待整理')
   if (filter.type === 'importStatus') parts.push('未入库')
+  if (filter.type === 'docType') parts.push(filter.value || '文献类型')
   const embedding = getFilterEmbedding(filter)
   if (embedding) parts.push(`智能视窗 / ${embeddingFilterChipLabel(embedding)}`)
   return parts.join(' · ')
@@ -3413,12 +3451,12 @@ const GridDocumentCard = memo(GridDocumentCardInner, areGridDocumentCardPropsEqu
 
 export default function LibraryView({
   onSelectDoc,
-  initialFilter = { type: 'all' },
   initialFocusSection,
   importRequest = 0,
   droppedImportRequest,
   onDroppedImportHandled,
   onOpenLibraryAi,
+  onAiContextChange,
   libraryProjects = [],
   activeLibraryProjectId = '',
   onLibraryProjectsChanged,
@@ -3482,9 +3520,8 @@ export default function LibraryView({
   const [batchProjectOperation, setBatchProjectOperation] = useState<'link' | 'move' | 'copy'>('link')
   const [batchProjectBusy, setBatchProjectBusy] = useState(false)
   const [folderDropTarget, setFolderDropTarget] = useState<{ id: string; position: FolderDropPosition } | null>(null)
-  const [sidebarWidth, setSidebarWidth] = useState(250)
-  const [sectionHeights, setSectionHeights] = useState({ smart: 24, folder: 30, tag: 46 })
-  const [collapsedSections, setCollapsedSections] = useState({ smart: false, folder: false, tag: false })
+  const [sidebarLayout, setSidebarLayout] = useState(loadSidebarLayout)
+  const { width: sidebarWidth, heights: sectionHeights, collapsed: collapsedSections } = sidebarLayout
   const [dragActive, setDragActive] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importProgressText, setImportProgressText] = useState('')
@@ -3518,7 +3555,6 @@ export default function LibraryView({
   const [shortcuts, setShortcuts] = useState<ShortcutMap | null>(null)
   const lastImportRequestRef = useRef(importRequest)
   const lastDroppedImportRequestRef = useRef(0)
-  const lastInitialFilterRef = useRef<LibraryFilter | null>(null)
   const listRequestSeqRef = useRef(0)
   const visibleListLoadingRequestRef = useRef(0)
   const listOffsetRef = useRef(0)
@@ -3701,48 +3737,11 @@ export default function LibraryView({
 
   useEffect(() => {
     try {
-      const raw = window.localStorage.getItem(LIBRARY_SIDEBAR_LAYOUT_KEY)
-      if (!raw) return
-
-      const parsed = JSON.parse(raw) as Partial<SidebarLayoutState>
-      if (typeof parsed.width === 'number') {
-        setSidebarWidth(Math.max(220, Math.min(420, parsed.width)))
-      }
-
-      if (parsed.heights) {
-        const nextHeights = {
-          smart: typeof parsed.heights.smart === 'number' ? parsed.heights.smart : 24,
-          folder: typeof parsed.heights.folder === 'number' ? parsed.heights.folder : 30,
-          tag: typeof parsed.heights.tag === 'number' ? parsed.heights.tag : 46
-        }
-        setSectionHeights(nextHeights)
-      }
-
-      if (parsed.collapsed) {
-        setCollapsedSections({
-          smart: !!parsed.collapsed.smart,
-          folder: !!parsed.collapsed.folder,
-          tag: !!parsed.collapsed.tag
-        })
-      }
-    } catch (error) {
-      console.warn('[LibraryView] Failed to restore sidebar layout', error)
-    }
-  }, [])
-
-  useEffect(() => {
-    const payload: SidebarLayoutState = {
-      width: sidebarWidth,
-      heights: sectionHeights,
-      collapsed: collapsedSections
-    }
-
-    try {
-      window.localStorage.setItem(LIBRARY_SIDEBAR_LAYOUT_KEY, JSON.stringify(payload))
+      window.localStorage.setItem(LIBRARY_SIDEBAR_LAYOUT_KEY, JSON.stringify(sidebarLayout))
     } catch (error) {
       console.warn('[LibraryView] Failed to persist sidebar layout', error)
     }
-  }, [collapsedSections, sectionHeights, sidebarWidth])
+  }, [sidebarLayout])
 
   useEffect(() => {
     try {
@@ -4231,7 +4230,20 @@ export default function LibraryView({
       folders: folderSectionRef,
       tags: tagSectionRef
     }
-    refs[section || 'tags']?.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const stack = sectionStackRef.current
+    const target = refs[section || 'tags'].current
+    if (!stack || !target) return
+
+    const viewport = stack.getBoundingClientRect()
+    const panel = target.getBoundingClientRect()
+    if (panel.top < viewport.top) {
+      stack.scrollBy({ top: panel.top - viewport.top, behavior: 'smooth' })
+    } else if (panel.bottom > viewport.bottom) {
+      stack.scrollBy({
+        top: Math.min(panel.top - viewport.top, panel.bottom - viewport.bottom),
+        behavior: 'smooth',
+      })
+    }
   }, [])
 
   const flushOcrStatusBuffer = useCallback(() => {
@@ -4397,17 +4409,9 @@ export default function LibraryView({
   }, [loadBaseData])
 
   useEffect(() => {
-    if (lastInitialFilterRef.current && isSameFilter(lastInitialFilterRef.current, initialFilter)) return
-    lastInitialFilterRef.current = initialFilter
-    if (!isSameFilter(filter, initialFilter)) {
-      setFilter(initialFilter)
-    }
-  }, [filter, initialFilter, setFilter])
-
-  useEffect(() => {
     if (!initialFocusSection) return undefined
-    const timer = window.setTimeout(() => focusSection(initialFocusSection), 150)
-    return () => window.clearTimeout(timer)
+    const frame = window.requestAnimationFrame(() => focusSection(initialFocusSection))
+    return () => window.cancelAnimationFrame(frame)
   }, [focusSection, initialFocusSection])
 
   useEffect(() => {
@@ -4915,28 +4919,25 @@ export default function LibraryView({
 
       if (state.mode === 'sidebar') {
         const deltaX = event.clientX - state.startX
-        setSidebarWidth(Math.max(220, Math.min(420, state.startWidth + deltaX)))
+        const width = Math.max(220, Math.min(420, state.startWidth + deltaX))
+        setSidebarLayout((current) => current.width === width ? current : { ...current, width })
         return
       }
 
       if (state.stackHeight <= 0) return
       const deltaPercent = ((event.clientY - state.startY) / state.stackHeight) * 100
 
-      if (state.mode === 'smart-folder') {
-        const nextSmart = Math.max(16, Math.min(60, state.startHeights.smart + deltaPercent))
-        const nextFolder = Math.max(18, Math.min(60, state.startHeights.folder - deltaPercent))
-        const used = nextSmart + nextFolder
-        const nextTag = Math.max(18, 100 - used)
-        setSectionHeights({ smart: nextSmart, folder: nextFolder, tag: nextTag })
-      }
-
-      if (state.mode === 'folder-tag') {
-        const nextFolder = Math.max(18, Math.min(60, state.startHeights.folder + deltaPercent))
-        const nextTag = Math.max(18, Math.min(64, state.startHeights.tag - deltaPercent))
-        const used = nextFolder + nextTag
-        const nextSmart = Math.max(16, 100 - used)
-        setSectionHeights({ smart: nextSmart, folder: nextFolder, tag: nextTag })
-      }
+      const [above, below] = state.mode === 'smart-folder' ? ['smart', 'folder'] as const : ['folder', 'tag'] as const
+      const heights = state.startHeights
+      const minimums = { smart: 16, folder: 18, tag: 18 }
+      const delta = Math.max(
+        Math.min(0, minimums[above] - heights[above]),
+        Math.min(Math.max(0, heights[below] - minimums[below]), deltaPercent),
+      )
+      setSidebarLayout((current) => ({
+        ...current,
+        heights: { ...heights, [above]: heights[above] + delta, [below]: heights[below] - delta },
+      }))
     }
 
     const handleMouseUp = () => {
@@ -5011,7 +5012,7 @@ export default function LibraryView({
 
   const filterTitle = useMemo(() => getFilterTitle(filter, folders, tags), [filter, folders, tags])
   const filterLabel = useMemo(() => getFilterChipLabel(filter, folders, tags), [filter, folders, tags])
-  const activeTagIds = useMemo(() => getActiveTagIds(filter), [filter])
+  const activeTagIds = useMemo(() => getFilterScopeTagIds(filter), [filter])
   const librarySearchFieldsLabel = useMemo(() => getLibrarySearchFieldsLabel(librarySearchFields), [librarySearchFields])
   const sortedSidebarTags = useMemo(() => sortDocumentTags(tags), [tags])
   const visibleDocumentTagOptions = useMemo(() => filterTagsByKeyword(sortedSidebarTags, documentTagSearch), [documentTagSearch, sortedSidebarTags])
@@ -5032,14 +5033,18 @@ export default function LibraryView({
   )
 
   const toggleTagFilter = useCallback(async (tagId: string) => {
-    const active = filter.type === 'tag' && activeTagIds.includes(tagId)
-    const nextIds = active
+    const nextIds = activeTagIds.includes(tagId)
       ? activeTagIds.filter((id) => id !== tagId)
       : [...activeTagIds, tagId]
 
-    await applyLibraryFilter(nextIds.length > 0 ? { type: 'tag', tagIds: nextIds } : { type: 'all' })
+    if (nextIds.length > 0) {
+      setFilter(mergeScopeFilter(filter, { type: 'tag', tagIds: nextIds }))
+    } else {
+      const folderId = getFilterScopeFolderId(filter)
+      setFilter(mergeScopeFilter(filter, folderId ? { type: 'folder', value: folderId } : { type: 'all' }))
+    }
     focusSection('tags')
-  }, [activeTagIds, applyLibraryFilter, filter.type, focusSection])
+  }, [activeTagIds, filter, focusSection, setFilter])
 
   const handleCreateFolder = async (parentId?: string | null) => {
     const name = newFolderName.trim()
@@ -5883,15 +5888,20 @@ export default function LibraryView({
     // Enter visible queue state before any settings/database IPC. A busy writer
     // must not leave the retry action stuck at “正在重新处理” with no progress bar.
     const now = Date.now()
+    const docsById = new Map(documentsRef.current.map((doc) => [doc.id, doc]))
+    const forceFullRerun = options?.forceFullRerun === true && options?.retryFailedPagesOnly !== true
     setOcrProgressByDoc((current) => {
       const next = { ...current }
       uniqueDocIds.forEach((docId) => {
+        const doc = docsById.get(docId)
         next[docId] = {
           ...(next[docId] || { docId, progress: 0 }),
           docId,
           status: 'queued',
           phase: 'queued',
           progress: 0,
+          completedPages: forceFullRerun ? 0 : doc?.ocr_completed_page_count ?? current[docId]?.completedPages,
+          totalPages: doc?.actual_page_count || doc?.page_count || current[docId]?.totalPages || undefined,
           message: `正在加入 OCR 队列，共 ${uniqueDocIds.length} 篇`,
           updatedAt: now,
         }
@@ -7621,20 +7631,24 @@ export default function LibraryView({
     }
   }
 
+  const hasAiSelection = batchMode && selectedIds.length > 0
+  const currentScopeAi = useMemo<LibraryAiOpenPayload>(() => ({
+    scope: { type: 'documents', docIds: hasAiSelection ? selectedIds : documents.map((item) => item.id) },
+    scopeLabel: hasAiSelection
+      ? `当前已选文献（${selectedIds.length} 篇）`
+      : `${filterTitle}已加载文献（${documents.length}/${documentTotal} 篇）`,
+  }), [documentTotal, documents, filterTitle, hasAiSelection, selectedIds])
+
+  useEffect(() => {
+    if (!onAiContextChange) return
+    const hasLibraryScope = hasAiSelection || Boolean(filterLabel || searchKey.trim())
+    const hasCurrentDocuments = !loading && documents.length > 0 && libraryWarmCache?.scopeKey === currentLibraryScopeKey
+    onAiContextChange(hasLibraryScope && hasCurrentDocuments ? currentScopeAi : null)
+    return () => onAiContextChange(null)
+  }, [currentLibraryScopeKey, currentScopeAi, documents.length, filterLabel, hasAiSelection, loading, onAiContextChange, searchKey])
+
   const openCurrentScopeAi = (initialTab: LibraryAiTab = 'qa') => {
-    if (!onOpenLibraryAi) return
-
-    const docIds = batchMode && selectedIds.length > 0
-      ? selectedIds
-      : documents.map((item) => item.id)
-
-    onOpenLibraryAi({
-      scope: { type: 'documents', docIds },
-      scopeLabel: batchMode && selectedIds.length > 0
-        ? `当前已选文献（${selectedIds.length} 篇）`
-        : `${filterTitle}已加载文献（${documents.length}/${documentTotal} 篇）`,
-      initialTab
-    })
+    onOpenLibraryAi?.({ ...currentScopeAi, initialTab })
   }
 
   const batchMenuItems: MenuProps['items'] = buildBatchMenuItems(
@@ -8098,7 +8112,10 @@ export default function LibraryView({
   }, [handleBatchMenu, handleDocumentOpen, openProjectTransfer, selectedIdSet, selectedIds])
 
   const toggleSectionCollapsed = (section: 'smart' | 'folder' | 'tag') => {
-    setCollapsedSections((current) => ({ ...current, [section]: !current[section] }))
+    setSidebarLayout((current) => ({
+      ...current,
+      collapsed: { ...current.collapsed, [section]: !current.collapsed[section] },
+    }))
   }
 
   const startSidebarResize = (event: MouseEvent<HTMLDivElement>) => {
@@ -8129,20 +8146,6 @@ export default function LibraryView({
     }
     document.body.style.cursor = 'row-resize'
     document.body.style.userSelect = 'none'
-  }
-
-  const getSectionWrapperStyle = (section: 'smart' | 'folder' | 'tag') => {
-    if (collapsedSections[section]) {
-      return {
-        flex: '0 0 auto',
-        minHeight: 42
-      }
-    }
-
-    return {
-      flex: `0 0 ${sectionHeights[section]}%`,
-      minHeight: section === 'smart' ? 140 : 170
-    }
   }
 
   const { startDragSelect: handleLibraryContentMouseDown } = useDragMultiSelect<HTMLDivElement>({
@@ -8281,24 +8284,19 @@ export default function LibraryView({
   ])
 
   return (
-    <Layout ref={layoutRef} className="library-view" style={{ height: '100%', background: 'transparent' }}>
-      <Sider
-        width={sidebarWidth}
-        style={{
-          background: 'rgba(0,0,0,0.18)',
-          borderRight: '1px solid rgba(255,255,255,0.06)',
-          padding: '16px 10px',
-          overflow: 'hidden'
-        }}
-      >
-        <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 12, minHeight: 0 }}>
-          <div ref={sectionStackRef} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+    <Layout ref={layoutRef} className="library-view">
+      <Sider width={sidebarWidth} className="library-sidebar">
+        <div className="library-sidebar-inset">
+          <div ref={sectionStackRef} className="library-sidebar-sections">
             <div
               ref={smartSectionRef}
-              style={{ ...getSectionWrapperStyle('smart'), display: 'flex', flexDirection: 'column', minHeight: 0, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: 10 }}
+              className="library-sidebar-section"
+              data-section="smart"
+              data-collapsed={collapsedSections.smart}
+              style={{ flexGrow: collapsedSections.smart ? 0 : sectionHeights.smart }}
             >
               <div
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: collapsedSections.smart ? 0 : 8 }}
+                className="library-sidebar-section-header"
               >
                 <div
                   onClick={() => toggleSectionCollapsed('smart')}
@@ -8399,14 +8397,17 @@ export default function LibraryView({
             </div>
 
             {!collapsedSections.smart && !collapsedSections.folder ? (
-              <div onMouseDown={startSectionResize('smart-folder')} style={{ height: 6, cursor: 'row-resize', borderRadius: 999, background: 'rgba(255,255,255,0.08)', flexShrink: 0 }} />
+              <div className="library-sidebar-section-divider" onMouseDown={startSectionResize('smart-folder')} />
             ) : null}
 
             <div
               ref={folderSectionRef}
-              style={{ ...getSectionWrapperStyle('folder'), display: 'flex', flexDirection: 'column', minHeight: 0, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: 10 }}
+              className="library-sidebar-section"
+              data-section="folder"
+              data-collapsed={collapsedSections.folder}
+              style={{ flexGrow: collapsedSections.folder ? 0 : sectionHeights.folder }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: collapsedSections.folder ? 0 : 8 }}>
+              <div className="library-sidebar-section-header">
                 <div onClick={() => toggleSectionCollapsed('folder')} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1, minWidth: 0 }}>
                   <span style={{ color: 'var(--gs-text-secondary)', fontSize: 12, fontWeight: 600 }}>文件夹</span>
                   <DownOutlined style={{ fontSize: 12, transform: collapsedSections.folder ? 'rotate(-90deg)' : 'rotate(0deg)', transition: 'transform 0.2s ease' }} />
@@ -8620,14 +8621,17 @@ export default function LibraryView({
             </div>
 
             {!collapsedSections.folder && !collapsedSections.tag ? (
-              <div onMouseDown={startSectionResize('folder-tag')} style={{ height: 6, cursor: 'row-resize', borderRadius: 999, background: 'rgba(255,255,255,0.08)', flexShrink: 0 }} />
+              <div className="library-sidebar-section-divider" onMouseDown={startSectionResize('folder-tag')} />
             ) : null}
 
             <div
               ref={tagSectionRef}
-              style={{ ...getSectionWrapperStyle('tag'), display: 'flex', flexDirection: 'column', minHeight: 0, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: 10 }}
+              className="library-sidebar-section"
+              data-section="tag"
+              data-collapsed={collapsedSections.tag}
+              style={{ flexGrow: collapsedSections.tag ? 0 : sectionHeights.tag }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: collapsedSections.tag ? 0 : 8 }}>
+              <div className="library-sidebar-section-header">
                 <div onClick={() => toggleSectionCollapsed('tag')} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1, minWidth: 0 }}>
                   <span style={{ color: 'var(--gs-text-secondary)', fontSize: 12, fontWeight: 600 }}>标签筛选</span>
                   <DownOutlined style={{ fontSize: 12, transform: collapsedSections.tag ? 'rotate(-90deg)' : 'rotate(0deg)', transition: 'transform 0.2s ease' }} />
@@ -8647,7 +8651,7 @@ export default function LibraryView({
                   <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', paddingRight: 2 }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignContent: 'flex-start' }}>
                       {sortedSidebarTags.map((item) => {
-                        const active = filter.type === 'tag' && activeTagIds.includes(item.id)
+                        const active = activeTagIds.includes(item.id)
                         return (
                           <Tooltip key={item.id} title={getTooltipTitle(item.name, 18)}>
                             <Tag
@@ -8691,21 +8695,125 @@ export default function LibraryView({
       />
 
       <Content
-        style={{ display: 'flex', flexDirection: 'column', position: 'relative' }}
+        className="library-main"
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={(event) => void handleDrop(event)}
       >
         <div className="library-toolbar">
-          <div className="library-toolbar-left">
-            <h2 style={{ fontSize: 16, fontWeight: 600, margin: 0 }}>
-              {filterTitle}
-              <span style={{ color: 'var(--gs-text-tertiary)', fontWeight: 400, marginLeft: 8, fontSize: 13 }}>
-                已加载 {documents.length}/{documentTotal} 篇{listHasMore ? ' · 向下滚动加载更多' : ''}{batchMode && selectedIds.length > 0 ? ` / 已选 ${selectedIds.length} 篇` : ''}
+          <div className="library-toolbar-header">
+            <div className="library-toolbar-heading">
+              <h2 title={filterTitle}>{filterTitle}</h2>
+              <span>
+                已加载 {documents.length}/{documentTotal} 篇{batchMode && selectedIds.length > 0 ? ` / 已选 ${selectedIds.length} 篇` : ''}
               </span>
-            </h2>
-            <Space.Compact style={{ width: 460, maxWidth: 'min(46vw, 520px)' }}>
+            </div>
+            <div className="library-toolbar-actions">
+              <Button size="small" icon={<PartitionOutlined />} onClick={() => setShowOrganizer(true)}>文献整理</Button>
+              <Segmented
+                size="small"
+                value={viewMode}
+                onChange={(value) => setViewMode(value as 'list' | 'grid')}
+                options={[
+                  { value: 'list', icon: <UnorderedListOutlined /> },
+                  { value: 'grid', icon: <AppstoreOutlined /> }
+                ]}
+              />
+              {batchMode ? (
+                <>
+                  <Button size="small" icon={<CloseOutlined />} onClick={() => { setBatchMode(false); clearSelection() }}>
+                    取消
+                  </Button>
+                  <Dropdown menu={{ items: batchMenuItems, onClick: handleBatchMenu }}>
+                    <Button size="small" type="primary" icon={<DownOutlined />}>
+                      批量操作{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}
+                    </Button>
+                  </Dropdown>
+                  <Button
+                    size="small"
+                    icon={<MinusCircleOutlined />}
+                    disabled={selectedIds.length === 0}
+                    onClick={() => confirmProjectRemoval([...selectedIds], true)}
+                  >
+                    移出项目
+                  </Button>
+                  <Popconfirm
+                    title="从总库批量永久删除"
+                    description={`将从所有项目永久删除 ${selectedIds.length} 篇文献及其文件、OCR、向量和关联数据。`}
+                    okText="删除"
+                    cancelText="取消"
+                    onConfirm={() => void handleBatchDelete()}
+                  >
+                    <Button size="small" danger icon={<DeleteOutlined />} disabled={selectedIds.length === 0}>
+                      永久删除
+                    </Button>
+                  </Popconfirm>
+                </>
+              ) : (
+                <>
+                  <Button size="small" icon={<CheckSquareOutlined />} onClick={() => setBatchMode(true)}>
+                    批量处理
+                  </Button>
+                  {hasActiveOcrQueue ? (
+                    <Popconfirm
+                      title="停止全部 OCR 队列？"
+                      description="会取消排队中和正在处理的 OCR（已完成页面保留）。重启后也不会再自动续跑这些任务。"
+                      okText="全部停止"
+                      cancelText="返回"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handleCancelAllPendingOcr()}
+                    >
+                      <Button size="small" danger icon={<CloseCircleOutlined />}>
+                        停止全部 OCR
+                      </Button>
+                    </Popconfirm>
+                  ) : null}
+                  {hasActiveEmbeddingQueue ? (
+                    <Popconfirm
+                      title="停止全部向量化队列？"
+                      description="会取消排队中和正在处理的向量化（已有完整向量索引会保留并恢复为「已向量化」）。重启后也不会再自动续跑这些任务。"
+                      okText="全部停止"
+                      cancelText="返回"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handleCancelAllPendingEmbeddings()}
+                    >
+                      <Button size="small" danger icon={<CloseCircleOutlined />}>
+                        停止全部向量化
+                      </Button>
+                    </Popconfirm>
+                  ) : null}
+                  <Button
+                    size="small"
+                    icon={<FileSearchOutlined />}
+                    loading={healthLoading}
+                    data-library-health-button="true"
+                    onClick={() => {
+                      const shouldOpenPanel = healthPanelCollapsed
+                      setHealthPanelCollapsed(!healthPanelCollapsed)
+                      if (shouldOpenPanel && !healthReport) void loadHealthReport()
+                    }}
+                  >
+                    健康检查
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<ReloadOutlined />}
+                    aria-label="刷新文献列表"
+                    onClick={() => {
+                      void loadDocuments()
+                    }}
+                  />
+                  <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => void handleImport()} style={{ display: 'none' }} aria-hidden>
+                    导入
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="library-toolbar-filters">
+            <Space.Compact className="library-toolbar-search">
               <Input
                 data-library-search-input="true"
                 placeholder="搜索所选范围"
@@ -8778,128 +8886,19 @@ export default function LibraryView({
               options={LIBRARY_PAGE_SIZE_OPTIONS.map((value) => ({ value, label: `每次 ${value} 篇` }))}
               style={{ width: 112 }}
             />
-            {filter.type !== 'all' && filterLabel ? (
-              <Tag
-                closable
-                onClose={(event) => {
-                  event.preventDefault()
-                  void applyLibraryFilter({ type: 'all' })
-                }}
-                color="blue"
-                style={{ marginTop: 4, fontSize: 12 }}
-              >
-                {filterLabel}
+            {filterLabel ? (
+              <Tag color="blue" className="library-filter-chip">
+                <span title={filterLabel}>{filterLabel}</span>
+                <button
+                  type="button"
+                  aria-label="清除文献筛选"
+                  title="清除文献筛选"
+                  onClick={() => setFilter({ type: 'all' })}
+                >
+                  <CloseOutlined aria-hidden="true" />
+                </button>
               </Tag>
             ) : null}
-          </div>
-
-          <div className="library-toolbar-right">
-            <Button size="small" icon={<PartitionOutlined />} onClick={() => setShowOrganizer(true)}>文献整理</Button>
-            <Segmented
-              size="small"
-              value={viewMode}
-              onChange={(value) => setViewMode(value as 'list' | 'grid')}
-              options={[
-                { value: 'list', icon: <UnorderedListOutlined /> },
-                { value: 'grid', icon: <AppstoreOutlined /> }
-              ]}
-            />
-            {batchMode ? (
-              <>
-                <Button size="small" icon={<CloseOutlined />} onClick={() => { setBatchMode(false); clearSelection() }}>
-                  取消
-                </Button>
-                <Dropdown menu={{ items: batchMenuItems, onClick: handleBatchMenu }}>
-                  <Button size="small" type="primary" icon={<DownOutlined />}>
-                    批量操作{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}
-                  </Button>
-                </Dropdown>
-                <Button
-                  size="small"
-                  icon={<MinusCircleOutlined />}
-                  disabled={selectedIds.length === 0}
-                  onClick={() => confirmProjectRemoval([...selectedIds], true)}
-                >
-                  移出项目
-                </Button>
-                <Popconfirm
-                  title="从总库批量永久删除"
-                  description={`将从所有项目永久删除 ${selectedIds.length} 篇文献及其文件、OCR、向量和关联数据。`}
-                  okText="删除"
-                  cancelText="取消"
-                  onConfirm={() => void handleBatchDelete()}
-                >
-                  <Button size="small" danger icon={<DeleteOutlined />} disabled={selectedIds.length === 0}>
-                    永久删除
-                  </Button>
-                </Popconfirm>
-              </>
-            ) : (
-              <>
-                <Button
-                  size="small"
-                  icon={<RobotOutlined />}
-                  onClick={() => openCurrentScopeAi('qa')}
-                  disabled={documents.length === 0}
-                >
-                  AI 助手
-                </Button>
-                <Button size="small" icon={<CheckSquareOutlined />} onClick={() => setBatchMode(true)}>
-                  批量处理
-                </Button>
-                {hasActiveOcrQueue ? (
-                  <Popconfirm
-                    title="停止全部 OCR 队列？"
-                    description="会取消排队中和正在处理的 OCR（已完成页面保留）。重启后也不会再自动续跑这些任务。"
-                    okText="全部停止"
-                    cancelText="返回"
-                    okButtonProps={{ danger: true }}
-                    onConfirm={() => void handleCancelAllPendingOcr()}
-                  >
-                    <Button size="small" danger icon={<CloseCircleOutlined />}>
-                      停止全部 OCR
-                    </Button>
-                  </Popconfirm>
-                ) : null}
-                {hasActiveEmbeddingQueue ? (
-                  <Popconfirm
-                    title="停止全部向量化队列？"
-                    description="会取消排队中和正在处理的向量化（已有完整向量索引会保留并恢复为「已向量化」）。重启后也不会再自动续跑这些任务。"
-                    okText="全部停止"
-                    cancelText="返回"
-                    okButtonProps={{ danger: true }}
-                    onConfirm={() => void handleCancelAllPendingEmbeddings()}
-                  >
-                    <Button size="small" danger icon={<CloseCircleOutlined />}>
-                      停止全部向量化
-                    </Button>
-                  </Popconfirm>
-                ) : null}
-                <Button
-                  size="small"
-                  icon={<FileSearchOutlined />}
-                  loading={healthLoading}
-                  data-library-health-button="true"
-                  onClick={() => {
-                    const shouldOpenPanel = healthPanelCollapsed
-                    setHealthPanelCollapsed(!healthPanelCollapsed)
-                    if (shouldOpenPanel && !healthReport) void loadHealthReport()
-                  }}
-                >
-                  健康检查
-                </Button>
-                <Button
-                  size="small"
-                  icon={<ReloadOutlined />}
-                  onClick={() => {
-                    void loadDocuments()
-                  }}
-                />
-                <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => void handleImport()} style={{ display: 'none' }} aria-hidden>
-                  导入
-                </Button>
-              </>
-            )}
           </div>
         </div>
 
@@ -8969,12 +8968,14 @@ export default function LibraryView({
 
         <div className={`library-drop-hint ${dragActive ? 'drag-over' : ''}`}>
           <InboxOutlined />
-          <span>{importing ? '正在后台导入文献，当前页面可继续使用' : '拖拽 PDF、图片、JSON、EPUB、TXT、Markdown 或文件夹到这里导入'}</span>
-          <small>
-            {importing
-              ? `${importProgressText || '正在处理文件和页面'}${importQueueLength > 0 ? `；队列中还有 ${importQueueLength} 个文件` : ''}`
-              : '拖拽文件夹时会创建同名文件夹，并导入其中的 PDF、图片、JSON、EPUB、TXT 或 Markdown'}
-          </small>
+          <div className="library-drop-copy">
+            <span>{importing ? '正在后台导入文献' : '拖拽 PDF、图片、JSON、EPUB、TXT、Markdown 或文件夹到这里导入'}</span>
+            <small>
+              {importing
+                ? `${importProgressText || '正在处理文件和页面'}${importQueueLength > 0 ? `；队列中还有 ${importQueueLength} 个文件` : ''}`
+                : '导入文件夹会保留子目录结构'}
+            </small>
+          </div>
           {!importing ? (
             <Segmented
               size="small"

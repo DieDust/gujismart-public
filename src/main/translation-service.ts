@@ -2,10 +2,10 @@ import { nanoid } from 'nanoid'
 import { BrowserWindow } from 'electron'
 import { runAiTask } from './ai'
 import { queryAll, queryOne, run, scheduleDatabaseSave, transaction } from './database'
-import { getActiveTranslationGlossary, getTranslationGlossaryVersionSignature } from './glossary-service'
+import { getActiveTranslationGlossary, termMatchesText } from './glossary-service'
 import { hydratePagePayloadRow, hydratePagePayloadRows, preparePagePayloadUpdate } from './page-payload-store'
 import { getErrorMessage } from '../shared/errors'
-import { markSearchIndexStaleForPages, notifySearchContentChanged } from './semantic-search'
+import { notifySearchContentChanged } from './semantic-search'
 import { resolveCanonicalPageContent } from './canonical-content'
 import { DEFAULT_TRANSLATION_STYLE, TRANSLATION_CACHE_VERSION, buildTranslationCacheKey } from '../shared/translation-cache'
 import { projectParallelTranslationBySourceCoverage } from '../shared/parallel-translation'
@@ -18,6 +18,7 @@ import {
   normalizeTranslationUnitStatus,
   parseTranslationUnitOutput,
   restoreTranslationText,
+  type TranslationUnitDraft,
 } from '../shared/translation-units'
 import {
   beginTranslationAttempt,
@@ -201,18 +202,16 @@ function importLegacyPageTranslation(page: DocumentPage, units: TranslationUnitV
      FROM page_translation_cache
      WHERE page_id = ? AND status = 'ready'
        AND COALESCE(translation_text, '') <> ''
-     ORDER BY updated_at DESC`,
+     ORDER BY updated_at DESC LIMIT 12`,
     [page.id],
   ))
-  const legacy = legacyRows[0]
-  if (!legacy) return false
   const candidates = units.filter((unit) => !unit.skipped)
-  const projection = projectParallelTranslationBySourceCoverage(
-    candidates.map((unit) => unit.sourceText),
-    legacy.source_text,
-    legacy.translation_text,
-  )
-  if (!projection.covered.every(Boolean) || projection.translations.some((text) => !text.trim())) return false
+  if (!candidates.length) return false
+  const sourceUnits = candidates.map((unit) => unit.sourceText)
+  const projection = legacyRows.map((legacy) =>
+    projectParallelTranslationBySourceCoverage(sourceUnits, legacy.source_text, legacy.translation_text),
+  ).find((match) => match.covered.every(Boolean) && match.translations.every((text) => text.trim()))
+  if (!projection) return false
   const now = new Date().toISOString()
   transaction(() => {
     candidates.forEach((unit, index) => {
@@ -232,29 +231,40 @@ function importLegacyPageTranslation(page: DocumentPage, units: TranslationUnitV
     })
   })
   scheduleDatabaseSave()
-  markSearchIndexStaleForPages([page.id])
   notifySearchContentChanged()
   return true
 }
 
 export function ensurePageTranslationUnits(pageId: string): TranslationUnitV1[] {
-  const page = getPage(pageId)
-  const drafts = buildTranslationUnitDrafts(page)
+  return ensureTranslationUnitsForPage(getPage(pageId))
+}
+
+function ensureTranslationUnitsForPage(page: DocumentPage): TranslationUnitV1[] {
+  const pageId = page.id
   const existingRows = getStoredRows(pageId)
+  const savedTextUnits = existingRows.some((row) => !row.skipped && row.translation_text.trim()) ? existingRows : []
+  const drafts = buildTranslationUnitDrafts(page, savedTextUnits)
   const existingById = new Map(existingRows.map((row) => [row.unit_id, row]))
   const draftIds = drafts.map((draft) => draft.id)
+  const activeIds = new Set(draftIds)
+  const changedDrafts = drafts.filter((draft) => {
+    const prior = existingById.get(draft.id)
+    return !prior || translationDraftChanged(prior, draft, Number(page.page_num || 0))
+  })
+  const retiredRows = existingRows.filter((row) => !activeIds.has(row.unit_id) && (!row.manual_override || !row.stale))
   const now = new Date().toISOString()
 
-  transaction(() => {
-    drafts.forEach((draft) => {
+  if (changedDrafts.length || retiredRows.length) transaction(() => {
+    changedDrafts.forEach((draft) => {
       const existing = existingById.get(draft.id)
       const sourceChanged = Boolean(existing && existing.source_hash !== draft.sourceHash)
+      const wasSkipped = Boolean(existing?.skipped)
       const translationText = draft.skipped
         ? draft.sourceText
-        : String(existing?.translation_text || '')
+        : wasSkipped ? '' : String(existing?.translation_text || '')
       const status = draft.skipped
         ? 'skipped'
-        : sourceChanged
+        : wasSkipped ? 'pending' : sourceChanged
           ? 'stale'
           : existing?.status || 'pending'
       run(
@@ -297,7 +307,7 @@ export function ensurePageTranslationUnits(pageId: string): TranslationUnitV1[] 
           existing?.glossary_signature || '',
           status,
           Number(existing?.manual_override || 0),
-          sourceChanged ? 1 : Number(existing?.stale || 0),
+          !draft.skipped && !wasSkipped && (sourceChanged || existing?.stale) ? 1 : 0,
           draft.skipped ? 1 : 0,
           existing?.quality_json || '{}',
           draft.sourceRect ? JSON.stringify(draft.sourceRect) : '',
@@ -307,7 +317,7 @@ export function ensurePageTranslationUnits(pageId: string): TranslationUnitV1[] 
         ],
       )
     })
-    if (draftIds.length > 0) {
+    if (retiredRows.length && draftIds.length > 0) {
       run(
         `DELETE FROM page_translation_units
          WHERE page_id = ? AND target_language = 'zh-CN'
@@ -315,7 +325,7 @@ export function ensurePageTranslationUnits(pageId: string): TranslationUnitV1[] 
            AND unit_id NOT IN (${draftIds.map(() => '?').join(',')})`,
         [page.id, ...draftIds],
       )
-    } else {
+    } else if (retiredRows.length) {
       run(
         `DELETE FROM page_translation_units
          WHERE page_id = ? AND target_language = 'zh-CN'
@@ -323,22 +333,59 @@ export function ensurePageTranslationUnits(pageId: string): TranslationUnitV1[] 
         [page.id],
       )
     }
+    retiredRows.filter((row) => row.manual_override).forEach((row) => {
+      run(
+        `UPDATE page_translation_units SET stale = 1, status = 'stale', updated_at = ?
+         WHERE page_id = ? AND unit_id = ? AND manual_override = 1`,
+        [now, page.id, row.unit_id],
+      )
+    })
   })
-  scheduleDatabaseSave()
+  if (changedDrafts.length || retiredRows.length) {
+    scheduleDatabaseSave()
+    if (retiredRows.length || changedDrafts.some((draft) => existingById.get(draft.id)?.status === 'ready')) {
+      notifySearchContentChanged()
+    }
+  }
 
-  let units = getStoredRows(pageId)
-    .filter((row) => drafts.some((draft) => draft.id === row.unit_id))
+  const storedRows = changedDrafts.length || retiredRows.length ? getStoredRows(pageId) : existingRows
+  let units = storedRows
+    .filter((row) => activeIds.has(row.unit_id))
     .map(rowToUnit)
   if (importLegacyPageTranslation(page, units)) {
     units = getStoredRows(pageId)
-      .filter((row) => drafts.some((draft) => draft.id === row.unit_id))
+      .filter((row) => activeIds.has(row.unit_id))
       .map(rowToUnit)
   }
   return units
 }
 
+function translationDraftChanged(row: TranslationUnitRow, draft: TranslationUnitDraft, pageNum: number): boolean {
+  return row.source_hash !== draft.sourceHash
+    || row.page_num !== pageNum || row.block_id !== draft.blockId || row.block_index !== draft.blockIndex
+    || row.unit_order !== draft.order || row.block_type !== draft.blockType
+    || Boolean(row.skipped) !== draft.skipped || row.source_index !== (draft.sourceIndex ?? null)
+    || (row.source_rect_json || '') !== (draft.sourceRect ? JSON.stringify(draft.sourceRect) : '')
+}
+
 export function getPageTranslationUnits(pageId: string): TranslationUnitV1[] {
   return ensurePageTranslationUnits(pageId)
+}
+
+export function readSavedPageTranslation(pageId: string): Array<{
+  unitId: string; sourceText: string; translationText: string; manual: boolean
+}> {
+  const rows = getStoredRows(pageId)
+  if (!rows.some((row) => row.status === 'ready' && !row.stale && !row.skipped)) return []
+  const drafts = buildTranslationUnitDrafts(getPage(pageId), rows)
+  const byId = new Map(rows.map((row) => [row.unit_id, row]))
+  return drafts.flatMap((draft) => {
+    const row = byId.get(draft.id)
+    if (!row || draft.skipped || row.status !== 'ready' || row.stale || row.source_hash !== draft.sourceHash || !row.translation_text.trim()) {
+      return []
+    }
+    return [{ unitId: row.unit_id, sourceText: draft.sourceText, translationText: row.translation_text, manual: Boolean(row.manual_override) }]
+  })
 }
 
 function chunkTranslationUnits(units: TranslationUnitV1[]): TranslationUnitV1[][] {
@@ -415,17 +462,20 @@ async function translateBatch(
   request: PageTranslationRequest,
   mode: TranslationMode,
   documentTitle: string,
-  modelSignature: string,
-  glossarySignature: string,
   review = false,
-): Promise<{ translations: Map<string, string>; invalidIds: string[] }> {
+): Promise<{ translations: Map<string, string>; invalidIds: string[]; terminologyIds: Set<string> }> {
   const formatted = formatTranslationUnitInput(units)
+  const glossary = getActiveTranslationGlossary({
+    docId: request.docId, projectId: request.glossaryProjectId, text: units.map((unit) => unit.sourceText).join('\n'),
+  })
   const draft = review
     ? units.map((unit) => `[${unit.id}] ${unit.translationText}`).join('\n')
     : ''
   const result = await runTranslationTaskWithBackoff(formatted.input, {
     pageId: request.pageId,
     glossaryProjectId: request.glossaryProjectId,
+    glossaryDocId: request.docId,
+    translationGlossaryHint: glossary.promptBlock,
     translationStyle: request.style || DEFAULT_TRANSLATION_STYLE,
     translationMode: mode,
     translationUnits: true,
@@ -439,6 +489,7 @@ async function translateBatch(
   const parsed = parseTranslationUnitOutput(result)
   const translations = new Map<string, string>()
   const invalidIds: string[] = []
+  const terminologyIds = new Set<string>()
   for (const unit of units) {
     const raw = parsed.get(unit.id) || ''
     const restored = restoreTranslationText(raw, formatted.protectedById[unit.id]?.placeholders || {})
@@ -452,9 +503,18 @@ async function translateBatch(
       invalidIds.push(unit.id)
       continue
     }
+    const matchedBookTerms = glossary.terms.filter((term) => term.scope === 'book' && termMatchesText(term, unit.sourceText))
+    const normalizedTarget = restored.text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+    const glossaryMismatch = matchedBookTerms.some((term) => {
+      const source = term.source_term.toLowerCase()
+      if (matchedBookTerms.some((other) => other.source_term.length > source.length
+        && other.source_term.toLowerCase().includes(source))) return false
+      return !normalizedTarget.includes(term.target_term.normalize('NFKC').replace(/\s+/g, '').toLowerCase())
+    })
+    if (glossaryMismatch) terminologyIds.add(unit.id)
     translations.set(unit.id, restored.text)
   }
-  return { translations, invalidIds }
+  return { translations, invalidIds, terminologyIds }
 }
 
 function getOrCreateUnitTranslationContext(
@@ -530,6 +590,7 @@ function saveTranslatedUnits(
   invalidIds: Set<string>,
   attemptIds: Map<string, string>,
   quality: Record<string, unknown>,
+  terminologyIds: Set<string>,
 ): void {
   for (const unit of units) {
     const attemptId = attemptIds.get(unit.id)
@@ -539,9 +600,10 @@ function saveTranslatedUnits(
       failTranslationAttempt(attemptId, invalidIds.has(unit.id) ? 'translation_quality_invalid' : 'translation_result_missing')
       continue
     }
-    commitMachineTranslationAttempt({ attemptId, translationText: translation, quality })
+    commitMachineTranslationAttempt({
+      attemptId, translationText: translation, quality: { ...quality, glossaryCheckPending: terminologyIds.has(unit.id) },
+    })
   }
-  markSearchIndexStaleForPages([pageId])
   notifySearchContentChanged()
 }
 
@@ -554,6 +616,7 @@ function saveLegacyPageCache(
   glossarySignature: string,
   style: TranslationStyle,
 ): void {
+  if (units.some((unit) => !unit.skipped && !isCurrentTranslation(unit))) return
   const sourceText = joinTranslationUnits(units, 'source')
   const translationText = joinTranslationUnits(units, 'translation')
   if (!sourceText || !translationText) return
@@ -601,6 +664,10 @@ function saveLegacyPageCache(
   scheduleDatabaseSave()
 }
 
+function isCurrentTranslation(unit: TranslationUnitV1): boolean {
+  return unit.status === 'ready' && !unit.stale && Boolean(unit.translationText.trim())
+}
+
 function buildPageResult(taskId: string, request: PageTranslationRequest, mode: TranslationMode, units: TranslationUnitV1[]): PageTranslationResult {
   const translatedCount = units.filter((unit) => unit.status === 'ready' && !unit.manualOverride).length
   const cachedCount = units.filter((unit) => unit.status === 'ready' && unit.manualOverride).length
@@ -619,7 +686,7 @@ function buildPageResult(taskId: string, request: PageTranslationRequest, mode: 
     cachedCount,
     failedCount,
     skippedCount,
-    complete: failedCount === 0 && units.every((unit) => unit.skipped || Boolean(unit.translationText)),
+    complete: units.length > 0 && units.every((unit) => unit.skipped || isCurrentTranslation(unit)),
   }
 }
 
@@ -631,17 +698,18 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
   if (page.doc_id !== request.docId) throw new Error('页面与文献不匹配')
   const doc = queryOne<Pick<Document, 'title'>>('SELECT title FROM documents WHERE id = ?', [request.docId])
   const modelSignature = makeModelSignature()
-  const glossarySignature = getTranslationGlossaryVersionSignature(request.glossaryProjectId)
   const glossary = getActiveTranslationGlossary({
+    docId: request.docId,
     projectId: request.glossaryProjectId,
     text: page.canonical_content?.text || '',
   })
-  let units = ensurePageTranslationUnits(request.pageId)
-  const requestedIds = new Set((request.unitIds || []).map(String))
+  let units = ensureTranslationUnitsForPage(page)
+  const requestedIds = request.unitIds ? new Set(request.unitIds.map(String)) : null
   const eligibleUnits = units.filter((unit) => (
     !unit.skipped
     && !unit.manualOverride
-    && (requestedIds.size === 0 || requestedIds.has(unit.id))
+    && (!requestedIds || requestedIds.has(unit.id))
+    && (!request.missingOnly || !isCurrentTranslation(unit))
   ))
   const desiredContextIds = new Map(eligibleUnits.map((unit) => [
     unit.id,
@@ -650,7 +718,7 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
       unit,
       request,
       mode,
-      glossary.signature || glossarySignature,
+      glossary.signature,
       doc?.title || request.documentTitle || '',
       mode === 'quality',
     ).id,
@@ -667,7 +735,7 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
     targetUnits,
     request,
     mode,
-    glossary.signature || glossarySignature,
+    glossary.signature,
     doc?.title || request.documentTitle || '',
     false,
   )
@@ -677,10 +745,10 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
     targetUnits.forEach((unit) => {
       run(
         `UPDATE page_translation_units
-         SET status = 'processing', mode = ?, model_signature = ?,
-             glossary_signature = ?, updated_at = ?
+         SET status = CASE WHEN status = 'ready' AND stale = 0 THEN status ELSE 'processing' END,
+             updated_at = ?
          WHERE page_id = ? AND unit_id = ? AND manual_override = 0`,
-        [mode, modelSignature, glossarySignature, now, request.pageId, unit.id],
+        [now, request.pageId, unit.id],
       )
     })
   })
@@ -695,36 +763,40 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
         request,
         mode,
         doc?.title || request.documentTitle || '',
-        modelSignature,
-        glossary.signature || glossarySignature,
       )
-      let translations = firstPass.translations
-      let invalidIds = firstPass.invalidIds
-      if (invalidIds.length > 0) {
-        const retryUnits = batch.filter((unit) => invalidIds.includes(unit.id))
-        const retry = await translateBatch(
-          retryUnits,
-          request,
-          mode,
-          doc?.title || request.documentTitle || '',
-          modelSignature,
-          glossary.signature || glossarySignature,
-        )
-        translations = new Map([...translations, ...retry.translations])
-        invalidIds = retry.invalidIds
+      const { translations, terminologyIds } = firstPass
+      const invalidIds = new Set(firstPass.invalidIds)
+      const retryIds = new Set([...invalidIds, ...terminologyIds])
+      if (retryIds.size > 0) {
+        const retryUnits = batch.filter((unit) => retryIds.has(unit.id)).map((unit) => ({
+          ...unit,
+          translationText: translations.get(unit.id) || '',
+        }))
+        try {
+          const retry = await translateBatch(retryUnits, request, mode, doc?.title || request.documentTitle || '', true)
+          for (const [id, translation] of retry.translations) {
+            if (!translations.has(id) || !retry.terminologyIds.has(id)) translations.set(id, translation)
+            invalidIds.delete(id)
+            if (retry.terminologyIds.has(id)) terminologyIds.add(id)
+            else terminologyIds.delete(id)
+          }
+        } catch {
+          throwIfTranslationCanceled(taskId)
+        }
       }
       saveTranslatedUnits(
         request.pageId,
         batch,
         translations,
-        new Set(invalidIds),
+        invalidIds,
         allAttemptIds,
         {
           batchIndex,
           batchCount: batches.length,
-          targetedRetry: firstPass.invalidIds.length,
+          targetedRetry: retryIds.size,
           glossaryTermCount: glossary.terms.length,
         },
+        terminologyIds,
       )
       throwIfTranslationCanceled(taskId)
       const progressUnits = ensurePageTranslationUnits(request.pageId)
@@ -744,7 +816,10 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
 
     units = ensurePageTranslationUnits(request.pageId)
     if (mode === 'quality') {
-      const reviewTargets = units.filter((unit) => !unit.skipped && !unit.manualOverride && unit.translationText && unit.status === 'ready')
+      const translatedIds = new Set(targetUnits.map((unit) => unit.id))
+      const reviewTargets = units.filter((unit) =>
+        translatedIds.has(unit.id) && !unit.skipped && !unit.manualOverride && !unit.stale && unit.translationText && unit.status === 'ready',
+      )
       for (const batch of chunkTranslationUnits(reviewTargets)) {
         throwIfTranslationCanceled(taskId)
         const reviewAttemptIds = beginTranslationBatchAttempts(
@@ -753,28 +828,23 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
           batch,
           request,
           mode,
-          glossary.signature || glossarySignature,
+          glossary.signature,
           doc?.title || request.documentTitle || '',
           true,
         )
         reviewAttemptIds.forEach((attemptId, unitId) => allAttemptIds.set(unitId, attemptId))
-        const review = await translateBatch(
-          batch,
-          request,
-          mode,
-          doc?.title || request.documentTitle || '',
-          modelSignature,
-          glossary.signature || glossarySignature,
-          true,
-        )
-        saveTranslatedUnits(
-          request.pageId,
-          batch,
-          review.translations,
-          new Set(review.invalidIds),
-          reviewAttemptIds,
-          { reviewed: true },
-        )
+        try {
+          const review = await translateBatch(batch, request, mode, doc?.title || request.documentTitle || '', true)
+          const invalidIds = new Set(review.invalidIds)
+          for (const unit of batch) {
+            if (review.terminologyIds.has(unit.id) && unit.quality.glossaryCheckPending !== true) invalidIds.add(unit.id)
+          }
+          saveTranslatedUnits(request.pageId, batch, review.translations, invalidIds, reviewAttemptIds, { reviewed: true }, review.terminologyIds)
+        } catch (error) {
+          throwIfTranslationCanceled(taskId)
+          const errorMessage = getErrorMessage(error, '译文校核失败')
+          reviewAttemptIds.forEach((attemptId) => failTranslationAttempt(attemptId, errorMessage.slice(0, 200)))
+        }
       }
       units = ensurePageTranslationUnits(request.pageId)
     }
@@ -794,7 +864,7 @@ export async function translatePageUnits(request: PageTranslationRequest): Promi
     Number(page.page_num || 0),
     units,
     modelSignature,
-    glossary.signature || glossarySignature,
+    glossary.signature,
     request.style || DEFAULT_TRANSLATION_STYLE,
   )
   return buildPageResult(taskId, request, mode, units)
@@ -814,7 +884,6 @@ export function updateTranslationUnit(unitId: string, payload: TranslationUnitUp
     expectedRevisionId: payload.expectedRevisionId,
     manualOverride: payload.manualOverride,
   })
-  markSearchIndexStaleForPages([row.page_id])
   notifySearchContentChanged()
   return rowToUnit(queryOne<TranslationUnitRow>(
     `SELECT * FROM page_translation_units WHERE unit_id = ? AND target_language = 'zh-CN'`,
@@ -823,8 +892,8 @@ export function updateTranslationUnit(unitId: string, payload: TranslationUnitUp
 }
 
 export function clearMachineTranslationUnits(docId: string, pageId?: string): number {
-  const rows = queryAll<{ unit_id: string }>(
-    `SELECT unit_id FROM page_translation_units
+  const rows = queryAll<{ page_id: string; status: TranslationUnitV1['status'] }>(
+    `SELECT page_id, status FROM page_translation_units
      WHERE doc_id = ? AND manual_override = 0 ${pageId ? 'AND page_id = ?' : ''}`,
     pageId ? [docId, pageId] : [docId],
   )
@@ -837,8 +906,7 @@ export function clearMachineTranslationUnits(docId: string, pageId?: string): nu
     pageId ? [new Date().toISOString(), docId, pageId] : [new Date().toISOString(), docId],
   )
   scheduleDatabaseSave()
-  if (pageId) markSearchIndexStaleForPages([pageId])
-  notifySearchContentChanged()
+  if (rows.length > 0) notifySearchContentChanged()
   return rows.length
 }
 

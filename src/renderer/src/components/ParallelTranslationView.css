@@ -1,0 +1,166 @@
+.translation-comparison {
+  box-sizing: border-box;
+  width: min(100%, var(--translation-width));
+  min-width: 0;
+  margin-inline: auto;
+  padding: 0 clamp(12px, 2.5%, 32px) 32px;
+  color: var(--translation-ink);
+  container: translation-reader / inline-size;
+}
+
+.translation-comparison__toolbar {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  background: var(--translation-paper);
+  border-bottom: 1px solid var(--translation-border);
+}
+
+.translation-comparison__context {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: baseline;
+  color: var(--translation-muted);
+  font-size: 12px;
+}
+
+.translation-comparison__title {
+  max-width: min(36ch, 72vw);
+  overflow: hidden;
+  color: var(--translation-ink);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.translation-comparison__body {
+  background: var(--translation-paper);
+  border: 1px solid var(--translation-border);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+}
+
+.translation-comparison__columns,
+.translation-comparison__pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.translation-comparison__columns {
+  color: var(--translation-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.translation-comparison__columns > span,
+.translation-comparison__cell {
+  padding: 13px clamp(15px, 3.8cqi, 34px);
+}
+
+.translation-comparison__pair {
+  border-top: 1px solid var(--translation-border);
+}
+
+.translation-comparison__columns > :nth-child(2),
+.translation-comparison__cell + .translation-comparison__cell {
+  border-inline-start: 1px solid var(--translation-border);
+}
+
+.translation-comparison__pair[data-active] {
+  background: color-mix(in srgb, var(--translation-accent) 6%, var(--translation-paper));
+}
+
+.translation-comparison__pair[data-active] > :first-child {
+  box-shadow: inset 3px 0 var(--translation-accent);
+}
+
+.translation-comparison__cell {
+  min-width: 0;
+}
+
+.translation-comparison__text {
+  font-family: 'Noto Serif SC', 'Source Han Serif SC', SimSun, serif;
+  font-size: var(--translation-font-size);
+  line-height: var(--translation-leading);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.translation-comparison__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 6px;
+}
+
+.translation-comparison__actions > span {
+  margin-inline-end: auto;
+}
+
+.translation-comparison__muted,
+.translation-comparison__side-label,
+.translation-comparison__previous > summary {
+  color: var(--translation-muted);
+  font-size: 12px;
+}
+
+.translation-comparison__side-label {
+  display: none;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.translation-comparison__previous > summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
+.translation-comparison:not([data-translation-layout='columns']) .translation-comparison__pair {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.translation-comparison:not([data-translation-layout='columns']) .translation-comparison__columns,
+.translation-comparison[data-translation-layout='translation'] [data-parallel-side='source'] {
+  display: none;
+}
+
+.translation-comparison:not([data-translation-layout='columns']) .translation-comparison__cell {
+  border-inline-start: 0;
+}
+
+.translation-comparison[data-translation-layout='alternating'] .translation-comparison__side-label {
+  display: block;
+}
+
+.translation-comparison[data-translation-layout='alternating'] [data-parallel-side='translation'] {
+  border-top: 1px dashed var(--translation-border);
+}
+
+@container translation-reader (max-width: 660px) {
+  .translation-comparison[data-translation-layout='columns'] .translation-comparison__columns {
+    display: none;
+  }
+
+  .translation-comparison[data-translation-layout='columns'] .translation-comparison__pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .translation-comparison[data-translation-layout='columns'] .translation-comparison__side-label {
+    display: block;
+  }
+
+  .translation-comparison[data-translation-layout='columns'] [data-parallel-side='translation'] {
+    border-inline-start: 0;
+    border-top: 1px dashed var(--translation-border);
+  }
+}

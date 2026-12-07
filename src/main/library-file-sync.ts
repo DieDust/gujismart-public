@@ -127,7 +127,7 @@ function availableNames(stem: string, extension = ''): Iterable<string> {
   }
 }
 
-async function localOriginal(dataDir: string, docId: string, filePath: string | null): Promise<{
+export async function findManagedLibraryOriginal(dataDir: string, docId: string, filePath: string | null): Promise<{
   path: string; identity: string
 } | undefined> {
   if (!filePath || !docId || /[\\/]/.test(docId) || docId === '.' || docId === '..') return undefined
@@ -260,10 +260,10 @@ async function reconcileProject(project: ProjectRevision): Promise<DiskSyncResul
           WHERE p.project_id = ? ORDER BY d.id, f.folder_id`,
         [project.id, project.id],
       )
-      const originals = new Map<string, Awaited<ReturnType<typeof localOriginal>>>()
+      const originals = new Map<string, Awaited<ReturnType<typeof findManagedLibraryOriginal>>>()
       for (const row of placements) {
         if (stopping) throw new Error('文献目录同步已暂停')
-        if (!originals.has(row.doc_id)) originals.set(row.doc_id, await localOriginal(dataDir, row.doc_id, row.file_path))
+        if (!originals.has(row.doc_id)) originals.set(row.doc_id, await findManagedLibraryOriginal(dataDir, row.doc_id, row.file_path))
         const original = originals.get(row.doc_id)
         const reusable = [...(previousByDocument.get(row.doc_id) || []), ...next.files.slice(-1).filter((entry) => entry.docId === row.doc_id)]
           .filter((entry) => !original || entry.sourceIdentity === original.identity)

@@ -6,7 +6,7 @@ import { nativeImage } from 'electron'
 import { nanoid } from 'nanoid'
 import { basename, dirname, extname, join } from 'path'
 import { posix as posixPath } from 'path'
-import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { copyFile, readFile, readdir, rm, stat, writeFile } from 'fs/promises'
 import JSZip from 'jszip'
 import { XMLParser } from 'fast-xml-parser'
@@ -42,7 +42,7 @@ import {
   removePdfRepositoryById,
   restorePdfAssetForDocumentAsync,
 } from '../pdf-assets'
-import { markSearchIndexStaleForDocuments, markSearchIndexStaleForPages, notifySearchContentChanged, queueAllDocumentsReindex, updateSearchIndexForPageEdit } from '../semantic-search'
+import { markSearchIndexStaleForDocuments, markSearchIndexStaleForPages, notifySearchContentChanged, queueAllDocumentsReindex } from '../semantic-search'
 import { invalidateVectorSearchCache } from '../embedding-index'
 import { syncDocumentMetadataTags } from '../metadata-tags'
 import {
@@ -53,8 +53,9 @@ import {
 } from '../library-state-cache'
 import { applyManualLiteraturePageAnchor, recomputeLiteraturePageMap, resetLiteraturePageMap } from '../literature-page-map'
 import { clearMachineTranslationUnits, ensurePageTranslationUnits, translatePageUnits } from '../translation-service'
+import { prepareBookTranslationGlossary } from '../book-translation-glossary'
 import { resolveFolderAndDescendantIds } from '../folder-scope'
-import { inspectManagedDeleteTarget, type ManagedDeleteKind } from '../managed-path-boundary'
+import { inspectManagedDeleteTarget, reserveImportStorage, type ManagedDeleteKind } from '../managed-path-boundary'
 import {
   buildOcrIncompleteCondition,
   buildOcrNeedsRepairCondition,
@@ -284,6 +285,7 @@ interface BookTranslationPageWorkItem extends BookTranslationPageRow {
   sourceIndex: number
   sourceText: string
   translationText: string
+  bilingualUnits?: Array<{ sourceText: string; translationText: string }>
   sourceHash: string
   onlyNonChinese: boolean
 }
@@ -1595,11 +1597,22 @@ function writeBookTranslationFile(doc: Pick<Document, 'id' | 'title'>, pages: Bo
     '',
   ]
   for (const page of pages) {
-    const translation = String(page.translationText || '').trim()
-    if (!translation) continue
-    lines.push(`## 第 ${page.page_num || '?'} 页`, '', normalizeBookTranslationText(translation), '')
+    if (page.bilingualUnits?.length) {
+      lines.push(`## 第 ${page.page_num || '?'} 页`, '')
+      for (const unit of page.bilingualUnits) {
+        lines.push('**原文**', '', unit.sourceText, '', '**译文**', '', unit.translationText, '')
+      }
+    } else if (page.translationText.trim()) {
+      lines.push(`## 第 ${page.page_num || '?'} 页`, '', normalizeBookTranslationText(page.translationText), '')
+    }
   }
-  writeFileSync(outputPath, lines.join('\n'), 'utf8')
+  const temporaryPath = `${outputPath}.${nanoid()}.tmp`
+  try {
+    writeFileSync(temporaryPath, lines.join('\n'), 'utf8')
+    renameSync(temporaryPath, outputPath)
+  } finally {
+    rmSync(temporaryPath, { force: true })
+  }
 }
 
 function saveBookTranslationCache(
@@ -3202,7 +3215,10 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
 
   const rawPages = hydratePagePayloadRows(queryAll<BookTranslationPageRow>(
     `SELECT id, doc_id, page_num, ocr_text, ocr_text_ref, proofed_text, proofed_text_ref,
-            ocr_result, ocr_result_ref
+            CASE WHEN COALESCE(NULLIF(TRIM(proofed_text), ''), proofed_text_ref, NULLIF(TRIM(ocr_text), ''), ocr_text_ref) IS NULL
+                 THEN ocr_result END AS ocr_result,
+            CASE WHEN COALESCE(NULLIF(TRIM(proofed_text), ''), proofed_text_ref, NULLIF(TRIM(ocr_text), ''), ocr_text_ref) IS NULL
+                 THEN ocr_result_ref END AS ocr_result_ref
      FROM pages WHERE doc_id = ? ORDER BY page_num`,
     [docId],
   ))
@@ -3253,7 +3269,7 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
   let failedPages = 0
   let completedPages = 0
   let nextPageIndex = 0
-  const defaultConcurrency = mode === 'fast' ? 4 : mode === 'quality' ? 1 : 2
+  const defaultConcurrency = mode === 'fast' ? 4 : mode === 'quality' ? 2 : 3
   const concurrency = Math.max(1, Math.min(4, Math.round(Number(options.concurrency || defaultConcurrency))))
 
   const emitProgress = (page: BookTranslationPageWorkItem | null, messageText: string, errorMessage?: string) => {
@@ -3275,11 +3291,26 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
     })
   }
 
-  const translateOnePage = async (page: BookTranslationPageWorkItem) => {
+  if (!options.retryFailedOnly) {
+    emitProgress(null, '正在准备本书术语表')
+    try {
+      const prepared = await prepareBookTranslationGlossary(docId, options.glossaryProjectId)
+      emitProgress(null, prepared.reused ? '沿用本书已有术语表' : `本书术语表新增 ${prepared.added} 条`)
+    } catch (error) {
+      emitProgress(null, '沿用本书已有术语，继续翻译', getErrorMessage(error, '提取本书术语失败'))
+    }
+  }
+
+  const translateOnePage = async (page: BookTranslationPageWorkItem, index: number) => {
     try {
       throwIfBookTranslationShuttingDown()
       const beforeUnits = ensurePageTranslationUnits(page.id)
-      const failedUnitIds = beforeUnits.filter((unit) => unit.status === 'error').map((unit) => unit.id)
+      page.bilingualUnits = beforeUnits.filter((unit) =>
+        !unit.skipped && unit.status === 'ready' && !unit.stale && unit.translationText.trim(),
+      )
+      const failedUnitIds = beforeUnits.filter((unit) =>
+        !unit.skipped && !unit.manualOverride && (unit.status !== 'ready' || unit.stale || unit.quality.glossaryCheckPending === true),
+      ).map((unit) => unit.id)
       if (options.retryFailedOnly && failedUnitIds.length === 0) {
         skippedPages += 1
         completedPages += 1
@@ -3287,10 +3318,10 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
         return
       }
       const wasReady = beforeUnits.length > 0 && beforeUnits.every((unit) => (
-        unit.skipped || Boolean(unit.translationText.trim())
+        unit.skipped || (unit.status === 'ready' && !unit.stale && Boolean(unit.translationText.trim()))
       ))
-      const previousPage = pages[page.sourceIndex - 1]
-      const nextPage = pages[page.sourceIndex + 1]
+      const previousPage = pages[index - 1]
+      const nextPage = pages[index + 1]
       emitProgress(page, `正在翻译第 ${page.page_num} 页`)
       const result = await translatePageUnits({
         docId,
@@ -3305,13 +3336,14 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
         pageContextBefore: previousPage?.sourceText.slice(0, 500) || '',
         pageContextAfter: nextPage?.sourceText.slice(0, 500) || '',
       })
-      page.translationText = result.translationText
+      page.bilingualUnits = result.units.filter((unit) =>
+        !unit.skipped && unit.status === 'ready' && !unit.stale && unit.translationText.trim(),
+      )
       if (!result.complete || result.failedCount > 0) failedPages += 1
       else if (result.skippedCount === result.units.length) skippedPages += 1
       else if (wasReady && !options.retryFailedOnly) cachedPages += 1
       else translatedPages += 1
       completedPages += 1
-      writeBookTranslationFile(doc, pages, outputPath)
       emitProgress(
         page,
         result.complete
@@ -3323,7 +3355,6 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
       failedPages += 1
       completedPages += 1
       const errorMessage = getErrorMessage(error, '页面翻译失败')
-      writeBookTranslationFile(doc, pages, outputPath)
       emitProgress(page, `第 ${page.page_num} 页翻译失败，已继续后续页面`, errorMessage)
     }
     await yieldToEventLoop()
@@ -3331,9 +3362,10 @@ async function runBookTranslationJob(docId: string, jobId: string, options: Book
 
   const workers = Array.from({ length: Math.min(concurrency, pages.length) }, async () => {
     while (!bookTranslationRuntimeShuttingDown && nextPageIndex < pages.length) {
-      const page = pages[nextPageIndex]
+      const index = nextPageIndex
+      const page = pages[index]
       nextPageIndex += 1
-      if (page) await translateOnePage(page)
+      if (page) await translateOnePage(page, index)
     }
   })
   const workerResults = await Promise.allSettled(workers)
@@ -4081,7 +4113,7 @@ function attachPageStatsForDocuments(documents: DocumentListItem[]): DocumentLis
 }
 
 function resolveListPdfAssetInfo(
-  doc: Pick<Document, 'id' | 'file_path'> & {
+  doc: Pick<Document, 'id' | 'file_path' | 'page_count'> & {
     metadata?: string | null
     image_page_count?: number | null
     ocr_status?: string | null
@@ -4094,10 +4126,16 @@ function resolveListPdfAssetInfo(
   const filePath = resolveManagedStoragePath(String(doc.file_path || '').trim(), doc.id)
   const looksLikePdf = extname(filePath).toLowerCase() === '.pdf'
 
-  // List views must stay cheap: trust document metadata + page image counts.
-  // Filesystem probes are deferred to open/detail paths.
+  // Check the source on zero-page OCR failures. Other list rows use saved metadata and image counts.
+  const missingFailedPdf = looksLikePdf
+    && doc.ocr_status === 'error'
+    && !(Number(doc.page_count || 0) > 0)
+    && imagePageCount === 0
+    && !isReadableLocalAssetPath(filePath)
   let state: VerifiedPdfAssetState = 'unknown'
-  if (looksLikePdf || imagePageCount > 0) {
+  if (missingFailedPdf) {
+    state = 'text_only'
+  } else if (looksLikePdf || imagePageCount > 0) {
     state = 'available'
   } else if (explicitState === 'text_only' || explicitState === 'available' || hasPdfFingerprint) {
     state = explicitState === 'available' ? 'available' : 'text_only'
@@ -4875,8 +4913,9 @@ export function registerDocumentIpc(): void {
       importFileIndex = fileIndex + 1
       fileCapabilityService.renewFileBatch(lease.leaseId, IMPORT_FILE_LEASE_TTL_MS)
       if (documentImportShuttingDown) break
+      const id = nanoid()
+      const releaseImportStorage = reserveImportStorage(id)
       try {
-        const id = nanoid()
         const ext = extname(filePath).toLowerCase()
         const title = basename(filePath, ext)
         const isPdfFile = ext === '.pdf'
@@ -5179,6 +5218,9 @@ export function registerDocumentIpc(): void {
           }
           : null
         const pdfPageCount = copiedPdf ? Math.max(0, Math.round(Number(await getPdfPageCountFast(destPath) || 0))) : 0
+        if (isPdfFile && !(await stat(destPath).catch(() => null))?.size) {
+          throw new Error('PDF 副本未保存成功，请重新选择原文件导入。')
+        }
         const deferPdfPageRecords = isPdfFile && shouldDeferImportPdfPageRecordInit(pdfPageCount)
         const pdfCompressionSettings = pdfFingerprint ? getPdfCompressionSettings() : null
         const importPdfCompression = pdfFingerprint && pdfCompressionSettings
@@ -5283,6 +5325,7 @@ export function registerDocumentIpc(): void {
         })
         if (documentImportShuttingDown) break
       } finally {
+        releaseImportStorage()
         for (let resultIndex = resultStartIndex; resultIndex < results.length; resultIndex += 1) {
           results[resultIndex].sourceGrantId = sourceGrantId
           results[resultIndex].displayName = basename(filePath)
@@ -5495,6 +5538,7 @@ export function registerDocumentIpc(): void {
   ipcMain.handle('documents:translateBook', async (_event, docId: string, options?: BookTranslationOptions): Promise<BookTranslationStartResult> => {
     const safeDocId = String(docId || '').trim()
     if (!safeDocId) throw new Error('缺少文献 ID')
+    assertDocumentInLibraryProject(safeDocId, getActiveLibraryProjectId())
     if (bookTranslationRuntimeShuttingDown) throw new Error('应用正在退出，已停止启动新的整书翻译任务')
 
     if (activeBookTranslationJobs.has(safeDocId)) {
@@ -6579,6 +6623,15 @@ export function registerDocumentIpc(): void {
     if (touchedOcrContent) {
       markDocumentTocDirty(page.doc_id)
     }
+    if ((touchedOcrContent || proofStatusChanged) && queryOne('SELECT 1 FROM page_translation_units WHERE page_id = ? LIMIT 1', [pageId])) {
+      try {
+        ensurePageTranslationUnits(pageId)
+      } catch (error) {
+        console.warn('[Translation] Could not reconcile changed translation units', error)
+        markSearchIndexStaleForPages([pageId])
+        notifySearchContentChanged()
+      }
+    }
     const pageOcrStatusChanged = normalizedData.ocr_status !== undefined
       && normalizedData.ocr_status !== page.ocr_status
     const shouldReconcileOcrState = (touchedOcrContent || pageOcrStatusChanged) && (
@@ -6591,10 +6644,6 @@ export function registerDocumentIpc(): void {
       syncDocumentOcrStatusAfterPageEdit(page.doc_id)
       refreshLibraryOcrStateAfterPageEdit(page.doc_id)
     }
-    // Single-page saves update the search index incrementally; the function
-    // falls back to the whole-document background rebuild whenever the
-    // in-place update is not provably safe.
-    updateSearchIndexForPageEdit(pageId)
     notifySearchContentChanged()
     scheduleDatabaseSave()
     return true

@@ -1,5 +1,4 @@
-import { stat } from 'fs/promises'
-import { readFile } from 'fs/promises'
+import { open, stat, type FileHandle } from 'node:fs/promises'
 import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api'
 import { getPdfJsNodeDocumentOptions } from './pdfjs-assets'
 import type { OcrRecognizeLayoutBlock, PdfTextLayerAnalysis, PdfTextLayerPageAnalysis } from '../shared/types'
@@ -28,6 +27,7 @@ interface CachedPdfPreflight {
 }
 
 const MAX_PREFLIGHT_CACHE_ENTRIES = 8
+const MAX_CACHED_ANALYZED_PAGES = 128
 const preflightCache = new Map<string, CachedPdfPreflight>()
 
 function isTextItem(value: unknown): value is PdfTextItem {
@@ -36,14 +36,12 @@ function isTextItem(value: unknown): value is PdfTextItem {
   return typeof item.str === 'string' && Array.isArray(item.transform) && item.transform.length >= 6
 }
 
-function samplePageNumbers(pageCount: number, maxSamples: number): number[] {
-  const count = Math.max(1, Math.min(pageCount, Math.floor(maxSamples)))
-  if (count >= pageCount) return Array.from({ length: pageCount }, (_item, index) => index + 1)
-  const pages = new Set<number>()
-  for (let index = 0; index < count; index += 1) {
-    pages.add(Math.max(1, Math.min(pageCount, Math.round(1 + index * (pageCount - 1) / Math.max(1, count - 1)))))
-  }
-  return [...pages].sort((left, right) => left - right)
+function samplePageNumbers(pageNumbers: number[], maxSamples: number): number[] {
+  const size = Math.max(1, Math.floor(maxSamples))
+  if (size >= pageNumbers.length) return pageNumbers
+  return Array.from({ length: size }, (_, index) =>
+    pageNumbers[Math.round(index * (pageNumbers.length - 1) / Math.max(1, size - 1))],
+  )
 }
 
 function invalidUnicodeRatio(text: string): number {
@@ -199,7 +197,7 @@ async function getImageObjectCount(page: {
 async function analyzePage(
   pdf: PDFDocumentProxy,
   pageNum: number,
-  imageOperatorCodes: Set<number>,
+  imageOperatorCodes: Set<number> | null,
 ): Promise<PdfTextLayerPageAnalysis> {
   const page = await pdf.getPage(pageNum)
   try {
@@ -215,7 +213,7 @@ async function analyzePage(
     const replacementRatio = replacementCharacterRatio(text)
     const coordinateCount = items.filter((item) => item.transform.every((value) => Number.isFinite(Number(value)))).length
     const coordinateCoverage = items.length > 0 ? coordinateCount / items.length : 0
-    const imageObjectCount = await getImageObjectCount(page, imageOperatorCodes)
+    const imageObjectCount = imageOperatorCodes ? await getImageObjectCount(page, imageOperatorCodes) : null
     const reasons: string[] = []
     if (cleanCount < 50) reasons.push('too_few_clean_characters')
     if (invalidRatio >= 0.04) reasons.push('invalid_unicode_ratio')
@@ -223,7 +221,7 @@ async function analyzePage(
     if (coordinateCoverage < 0.6) reasons.push('insufficient_text_coordinates')
     if (Math.max(viewport.width, viewport.height) / Math.max(1, Math.min(viewport.width, viewport.height)) > 10) reasons.push('extreme_page_aspect_ratio')
     if (hasSuspiciousPunctuationRun(text)) reasons.push('suspicious_punctuation_run')
-    if (imageObjectCount > 0 && cleanCount < 20) reasons.push('image_dominant_page')
+    if (imageObjectCount && cleanCount < 20) reasons.push('image_dominant_page')
     const mode: PdfTextLayerPageAnalysis['mode'] = reasons.length === 0 ? 'native_text' : 'ocr'
     return {
       pageNum,
@@ -259,40 +257,96 @@ function trimCache(): void {
   }
 }
 
+async function readPdfRange(file: FileHandle, begin: number, end: number): Promise<Uint8Array> {
+  const bytes = new Uint8Array(end - begin)
+  let offset = 0
+  while (offset < bytes.length) {
+    const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, begin + offset)
+    if (!bytesRead) throw new Error('PDF 在读取期间发生了变化')
+    offset += bytesRead
+  }
+  return bytes
+}
+
 export async function analyzePdfTextLayer(
   filePath: string,
-  options: { maxSamplePages?: number; analyzeAllPages?: boolean } = {},
+  options: {
+    maxSamplePages?: number
+    analyzeAllPages?: boolean
+    pageNumbers?: number[]
+    collectImageMetrics?: boolean
+    signal?: AbortSignal
+  } = {},
 ): Promise<PdfTextLayerAnalysis> {
+  options.signal?.throwIfAborted()
+  const requested = options.pageNumbers && [...new Set(options.pageNumbers.filter((page) => Number.isSafeInteger(page) && page > 0))].sort((left, right) => left - right)
+  const includeImages = options.collectImageMetrics !== false
   const fileStat = await stat(filePath)
-  const signature = `${fileStat.size}:${fileStat.mtimeMs}:${options.maxSamplePages || 10}:${options.analyzeAllPages === true}`
+  const signature = `${fileStat.size}:${fileStat.mtimeMs}:${options.maxSamplePages || 10}:${Boolean(options.analyzeAllPages)}:${includeImages}:${requested?.join(',') ?? 'all'}`
   const cached = preflightCache.get(filePath)
   if (cached?.signature === signature) return cached.analysis
 
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-  const data = new Uint8Array(await readFile(filePath))
-  const loadingTask = pdfjs.getDocument(getPdfJsNodeDocumentOptions({
-    data,
-  }))
-  const pdf = await loadingTask.promise
+  options.signal?.throwIfAborted()
+  const file = await open(filePath, 'r')
+  const rangeChunkSize = 64 * 1024
+  let stopped = false
+  let loadingTask: ReturnType<typeof pdfjs.getDocument> | undefined
+  let closing: Promise<void> | undefined
+  let rejectRead: (reason: unknown) => void = () => undefined
+  const interrupted = new Promise<never>((_, reject) => { rejectRead = reject })
+  void interrupted.catch(() => undefined)
+  const closeReader = () => closing ??= loadingTask?.destroy().catch(() => undefined)
+  const stopReading = (error: unknown) => {
+    if (stopped) return
+    stopped = true
+    rejectRead(error)
+    void closeReader()
+  }
+  const abort = () => stopReading(options.signal?.reason)
+  options.signal?.addEventListener('abort', abort, { once: true })
   try {
-    const sampledPageNums = samplePageNumbers(pdf.numPages, options.maxSamplePages || 10)
-    const imageOperatorCodes = new Set<number>([
+    const initialData = await readPdfRange(file, 0, Math.min(fileStat.size, rangeChunkSize))
+    options.signal?.throwIfAborted()
+    // Use the local file handle for PDF.js byte-range requests. No full-file preload is needed to sample a few pages.
+    const range = new class extends pdfjs.PDFDataRangeTransport {
+      requestDataRange(begin: number, end: number): void {
+        void readPdfRange(file, begin, end).then((bytes) => {
+          if (!stopped) this.onDataRange(begin, bytes)
+        }).catch(stopReading)
+      }
+
+      abort(): void {
+        stopped = true
+      }
+    }(fileStat.size, initialData, true)
+    loadingTask = pdfjs.getDocument(getPdfJsNodeDocumentOptions({ range, rangeChunkSize, disableStream: true, disableAutoFetch: true }))
+    const pdf = await Promise.race([loadingTask.promise, interrupted])
+    const selected = requested
+      ? requested.filter((page) => page <= pdf.numPages)
+      : Array.from({ length: pdf.numPages }, (_, index) => index + 1)
+    const sampledPageNums = samplePageNumbers(selected, options.maxSamplePages || 10)
+    const imageOperatorCodes = includeImages ? new Set<number>([
       pdfjs.OPS.paintImageXObject,
       pdfjs.OPS.paintInlineImageXObject,
       pdfjs.OPS.paintImageMaskXObject,
       pdfjs.OPS.paintSolidColorImageMask,
-    ].filter((value) => Number.isFinite(value)))
+    ].filter((value) => Number.isFinite(value))) : null
+    const inspect = (page: number) => {
+      options.signal?.throwIfAborted()
+      return Promise.race([analyzePage(pdf, page, imageOperatorCodes), interrupted])
+    }
     const sampledPages: PdfTextLayerPageAnalysis[] = []
     for (const pageNum of sampledPageNums) {
-      sampledPages.push(await analyzePage(pdf, pageNum, imageOperatorCodes))
+      sampledPages.push(await inspect(pageNum))
     }
     const sampledMode = summarizeMode(sampledPages)
     let pages = sampledPages
-    if (options.analyzeAllPages && sampledMode !== 'ocr' && sampledPageNums.length < pdf.numPages) {
+    if (options.analyzeAllPages && sampledMode !== 'ocr' && sampledPageNums.length < selected.length) {
       const sampledByPage = new Map(sampledPages.map((page) => [page.pageNum, page]))
       pages = []
-      for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
-        pages.push(sampledByPage.get(pageNum) || await analyzePage(pdf, pageNum, imageOperatorCodes))
+      for (const pageNum of selected) {
+        pages.push(sampledByPage.get(pageNum) || await inspect(pageNum))
       }
     }
     const nativeTextPageCount = pages.filter((page) => page.mode === 'native_text').length
@@ -306,11 +360,16 @@ export async function analyzePdfTextLayer(
       analyzedAt: new Date().toISOString(),
       pages,
     }
-    preflightCache.set(filePath, { signature, analysis })
-    trimCache()
+    if (pages.length <= MAX_CACHED_ANALYZED_PAGES) {
+      preflightCache.set(filePath, { signature, analysis })
+      trimCache()
+    }
     return analysis
   } finally {
-    await pdf.destroy()
+    options.signal?.removeEventListener('abort', abort)
+    stopped = true
+    await closeReader()
+    await file.close()
   }
 }
 

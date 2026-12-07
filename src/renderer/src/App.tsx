@@ -1,5 +1,5 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react'
-import { lazy, Suspense, useLayoutEffect } from 'react'
+import { lazy, Suspense, useCallback, useLayoutEffect } from 'react'
 import { Alert, Button, Dropdown, Input, Layout, Menu, Modal, Popover, Progress, Space, Spin, Tooltip, message, notification } from 'antd'
 import {
   BookOutlined,
@@ -619,7 +619,7 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
   const [renamingTabGroupTitle, setRenamingTabGroupTitle] = useState('')
   const [tabGroupSettingsOpenId, setTabGroupSettingsOpenId] = useState<string | null>(null)
   const [tabGroupSettingsTitle, setTabGroupSettingsTitle] = useState('')
-  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>({ type: 'all' })
+  const setLibraryFilter = useDocumentStore((state) => state.setFilter)
   const [libraryFocusSection, setLibraryFocusSection] = useState<'tags' | 'folders' | 'smart' | undefined>(undefined)
   const [libraryAiOpen, setLibraryAiOpen] = useState(false)
   const [libraryImportRequest, setLibraryImportRequest] = useState(0)
@@ -629,6 +629,10 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
   const [libraryAiScopeLabel, setLibraryAiScopeLabel] = useState('')
   const [libraryAiInitialTab, setLibraryAiInitialTab] = useState<LibraryAiTab>('qa')
   const [libraryAiResearchProjectId, setLibraryAiResearchProjectId] = useState<string | null>(null)
+  const libraryAiContextRef = useRef<LibraryAiOpenPayload | null>(null)
+  const updateLibraryAiContext = useCallback((context: LibraryAiOpenPayload | null) => {
+    libraryAiContextRef.current = context
+  }, [])
   const [activeResearchProjectId, setActiveResearchProjectId] = useState<string | null>(null)
   const [libraryProjects, setLibraryProjects] = useState<LibraryProject[]>(initialLibraryProjects)
   const [activeLibraryProject, setActiveLibraryProject] = useState<LibraryProject | null>(initialLibraryProject)
@@ -839,7 +843,7 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
   const interactStart = useRef({ mouseX: 0, mouseY: 0, panelX: 0, panelY: 0, panelW: 0, panelH: 0 })
   const panelFrameRef = useRef<number | null>(null)
   const pendingPanelStyleRef = useRef<{ x: number; y: number; w?: number; h?: number } | null>(null)
-  const aiButtonRef = useRef<HTMLDivElement>(null)
+  const aiButtonRef = useRef<HTMLButtonElement>(null)
   const btnPosRef = useRef({ x: 0, y: 0 })
   const btnDragState = useRef({
     isDragging: false,
@@ -2899,9 +2903,9 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
         return (
           <LibraryView
             onSelectDoc={openDocumentTarget}
-            initialFilter={libraryFilter}
             initialFocusSection={libraryFocusSection}
             onOpenLibraryAi={openLibraryAi}
+            onAiContextChange={updateLibraryAiContext}
             importRequest={libraryImportRequest}
             droppedImportRequest={libraryDroppedImportRequest}
             onDroppedImportHandled={(requestId) => {
@@ -3488,10 +3492,12 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
       ) : null}
 
       {showFloatingActions ? (
-        <div
+        <button
+          type="button"
           ref={aiButtonRef}
           className="ai-float-button-rect"
           title="打开 AI 助手"
+          aria-label="打开 AI 助手"
           style={{ transform: `translate(${btnPosRef.current.x}px, ${btnPosRef.current.y}px)` }}
           onMouseDown={(event) => {
             event.preventDefault()
@@ -3509,9 +3515,10 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
               document.body.style.cursor = 'grabbing'
             }, 200)
           }}
-          onClick={() => {
-            if (!btnDragState.current.moved) {
+          onClick={(event) => {
+            if (event.detail === 0 || !btnDragState.current.moved) {
               openLibraryAi({
+                ...(activeViewKey === 'library' ? libraryAiContextRef.current : null),
                 question: '',
                 researchProjectId: activeViewKey === 'research' || activeViewKey === 'knowledge' ? activeResearchProjectId : null,
               })
@@ -3519,7 +3526,7 @@ export default function App({ initialLibraryProject, initialLibraryProjects }: A
           }}
         >
           AI
-        </div>
+        </button>
       ) : null}
 
       <div

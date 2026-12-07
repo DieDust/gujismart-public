@@ -3,7 +3,7 @@ import { Alert, Button, Checkbox, Input, Modal, Select, Space, Tabs, Typography,
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import type {
   LibraryOrganizationChange, LibraryOrganizationDraft, LibraryOrganizationField, LibraryOrganizationFolderMode,
-  LibraryOrganizationRequest, LibraryOrganizationRule, LibraryOrganizationScope,
+  LibraryOrganizationRequest, LibraryOrganizationRule, LibraryOrganizationScope, LlmProviderProfile,
 } from '@shared/types'
 import { getErrorMessage } from '@shared/errors'
 import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
@@ -83,6 +83,7 @@ function describeChange(change: LibraryOrganizationChange) {
 export default function LibraryOrganizerModal({ selectedIds, folderId, folderName, unfiled, onClose }: Props) {
   const [projectId, setProjectId] = useState('')
   const [settings, setSettings] = useState(DEFAULTS)
+  const [aiProfile, setAiProfile] = useState<LlmProviderProfile | null>(null)
   const [scopeKey, setScopeKey] = useState<'documents' | 'folder' | 'unfiled' | 'project'>(
     selectedIds.length ? 'documents' : folderId ? 'folder' : unfiled ? 'unfiled' : 'project',
   )
@@ -97,6 +98,9 @@ export default function LibraryOrganizerModal({ selectedIds, folderId, folderNam
 
   useEffect(() => {
     let alive = true
+    void window.api.listLlmProviderProfiles().then(({ current }) => {
+      if (alive) setAiProfile(current)
+    }).catch(() => undefined)
     void window.api.getActiveLibraryProject().then(async (project) => {
       if (!alive) return
       setSettings(storedSettings(project.id))
@@ -236,6 +240,7 @@ export default function LibraryOrganizerModal({ selectedIds, folderId, folderNam
           {
             key: 'configure', label: '新建整理', children: (
               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                <Typography.Text type="secondary">选好范围和字段后生成预览，再到「待审核」勾选并应用建议。</Typography.Text>
                 <div>
                   <label htmlFor="organizer-scope">整理范围</label>
                   <Select id="organizer-scope" style={{ display: 'block', width: '100%' }} value={scopeKey} options={scopeOptions} disabled={busy}
@@ -247,6 +252,9 @@ export default function LibraryOrganizerModal({ selectedIds, folderId, folderNam
                     onChange={(values) => updateSettings({ fields: values as LibraryOrganizationField[] })} />
                   {settings.fields.includes('title') ? (
                     <Typography.Text type="secondary">修改标题会同步到收录同一篇文献的其他项目。</Typography.Text>
+                  ) : null}
+                  {settings.fields.includes('fileName') ? (
+                    <Typography.Text type="secondary">磁盘文件名用于本项目同步到「文献目录」的文件。</Typography.Text>
                   ) : null}
                 </Space>
                 {settings.fields.includes('folder') ? (
@@ -284,12 +292,22 @@ export default function LibraryOrganizerModal({ selectedIds, folderId, folderNam
                   添加正则规则
                 </Button>
                 <Checkbox disabled={busy} checked={settings.useAi} onChange={(event) => updateSettings({ useAi: event.target.checked })}>
-                  使用当前 AI 模型补充规则尚未填写的字段
+                  用当前 AI 生成整理建议
                 </Checkbox>
                 {settings.useAi ? (
-                  <Input.TextArea aria-label="AI 整理要求" placeholder="写下分类标准或命名要求。模型会收到文献标题及部分正文。"
-                    maxLength={4000} autoSize={{ minRows: 2, maxRows: 6 }} disabled={busy} value={settings.prompt}
-                    onChange={(event) => updateSettings({ prompt: event.target.value })} />
+                  <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                    <Typography.Text>
+                      当前模型　{aiProfile ? `${aiProfile.provider || aiProfile.name} · ${aiProfile.model}` : '使用设置中启用的模型'}
+                    </Typography.Text>
+                    {aiProfile?.credential && !aiProfile.credential.configured ? (
+                      <Typography.Text type="warning">请在设置中的 AI 服务添加密钥或切换模型。</Typography.Text>
+                    ) : null}
+                    <Typography.Text type="secondary">模型读取文献标题和部分正文，补充正则规则尚未填入的字段。</Typography.Text>
+                    <label htmlFor="organizer-ai-prompt">整理要求（选填）</label>
+                    <Input.TextArea id="organizer-ai-prompt" placeholder="例如按朝代和主题归入二级文件夹，再添加地域标签。"
+                      maxLength={4000} autoSize={{ minRows: 2, maxRows: 6 }} disabled={busy} value={settings.prompt}
+                      onChange={(event) => updateSettings({ prompt: event.target.value })} />
+                  </Space>
                 ) : null}
                 <Space wrap>
                   <Button type="primary" disabled={!projectId} loading={busy} onClick={() => void generate()}>生成整理预览</Button>

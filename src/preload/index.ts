@@ -104,6 +104,7 @@ import type {
   Folder,
   FolderContentResult,
   FolderContentOptions,
+  LibraryFolderRecoveryPreview,
   LibraryOrganizationDraft,
   LibraryOrganizationPreview,
   LibraryOrganizationRequest,
@@ -640,6 +641,9 @@ const api = {
   listFolders: (): Promise<Folder[]> => ipcRenderer.invoke('folders:list'),
   openLibraryDiskFolder: (folderId: string | null): Promise<{ missingFiles: number }> =>
     ipcRenderer.invoke('folders:openDisk', folderId),
+  previewLibraryFolderRecovery: (): Promise<LibraryFolderRecoveryPreview | null> => ipcRenderer.invoke('folders:previewImportRecovery'),
+  applyLibraryFolderRecovery: (previewId: string): Promise<{ applied: number }> => ipcRenderer.invoke('folders:applyImportRecovery', previewId),
+  cancelLibraryFolderRecovery: (): Promise<void> => ipcRenderer.invoke('folders:cancelImportRecovery'),
   listLibraryOrganizationDrafts: (projectId: string): Promise<LibraryOrganizationDraft[]> =>
     ipcRenderer.invoke('organizer:listDrafts', projectId),
   previewLibraryOrganization: (request: LibraryOrganizationRequest): Promise<LibraryOrganizationPreview> =>
@@ -1070,6 +1074,8 @@ const api = {
 
   listTranslationGlossaryTerms: (payload?: TranslationGlossaryListOptions): Promise<TranslationGlossaryTerm[]> =>
     ipcRenderer.invoke('glossary:listTerms', payload),
+  prepareBookTranslationGlossary: (docId: string, projectId?: string | null): Promise<import('../shared/types').BookGlossaryPreparationResult> =>
+    ipcRenderer.invoke('glossary:prepareBook', docId, projectId),
   upsertTranslationGlossaryTerm: (payload: TranslationGlossaryTermPayload): Promise<TranslationGlossaryTerm> =>
     ipcRenderer.invoke('glossary:upsertTerm', payload),
   deleteTranslationGlossaryTerm: (id: string): Promise<boolean> =>
