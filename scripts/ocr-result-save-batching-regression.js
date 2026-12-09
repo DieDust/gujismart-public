@@ -891,7 +891,8 @@ assert(
     && semanticSearchSource.includes('export function resumeBackgroundSearchReindex')
     && semanticSearchSource.includes('let backgroundReindexPauseDepth = 0')
     && scheduleBackgroundReindexBody.includes('if (isBackgroundReindexPaused()) return')
-    && semanticSearchSource.includes('if (isBackgroundReindexPaused()) return null'),
+    && semanticSearchSource.includes('incremental: paused || !queuedReindexDocIds.has(dirtyDocId)')
+    && semanticSearchSource.includes('allowFullReindex: !isBackgroundReindexPaused()'),
   'search indexing should defer queued full rebuilds while letting saved pages stay up to date.',
 )
 assert(

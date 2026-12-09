@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { createHash } from 'crypto'
 import { parentPort } from 'worker_threads'
 import { getErrorMessage } from '../shared/errors'
+import { DATABASE_WAL_RETAIN_BYTES } from './database-wal-settings'
 import { deriveOcrReadingBlocksFromIr, deriveOcrTextFromIr, getOrBuildOcrPageIr } from '../shared/ocr-ir'
 import {
   createManualLayoutLocationKey,
@@ -230,6 +231,7 @@ function openWorkerDatabase(dbFilePath: string) {
     sqlite.pragma('foreign_keys = ON')
     sqlite.pragma('synchronous = NORMAL')
     sqlite.pragma('wal_autocheckpoint = 0')
+    sqlite.pragma(`journal_size_limit = ${DATABASE_WAL_RETAIN_BYTES}`)
     const rows = queryAll<{ name: string }>(sqlite,
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('search_segments_fts', 'search_segments_trigram')",
     )
@@ -1025,6 +1027,7 @@ async function reindexDocument(task: SearchIndexWorkerTask): Promise<SearchReind
         return reindexDirtyPages(connection, docId)
       }
     }
+    if (task.allowFullReindex === false) return { docId, status: 'deferred', segmentCount: 0 }
 
     const dirtyPages = queryAll<DirtySearchPage>(sqlite,
       'SELECT page_id, revision FROM search_index_dirty_pages WHERE doc_id = ?', [docId])

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3'
 import { parentPort } from 'worker_threads'
 import { getErrorMessage } from '../shared/errors'
+import { DATABASE_WAL_RETAIN_BYTES } from './database-wal-settings'
 import type {
   DocumentDeleteWorkerProgress,
   DocumentDeleteWorkerResult,
@@ -423,6 +424,7 @@ function deleteDocumentBatch(
   reportStage('正在清理 OCR 历史数据')
   deleteRowsByDocIds(sqlite, 'metadata_candidates', documentIds)
   deleteRowsByDocIds(sqlite, 'page_ocr_versions', documentIds)
+  deleteRowsByDocIds(sqlite, 'paddle_ocr_pdf_jobs', documentIds)
   deleteOcrData(sqlite, documentIds)
 
   reportStage('正在清理批处理、AI 与翻译数据')
@@ -482,6 +484,7 @@ function deleteDocuments(task: DocumentDeleteWorkerTask): DocumentDeleteWorkerRe
     // every new worker connection otherwise defaults back to 1,000 WAL pages
     // and performs checkpoint I/O on its own commit path.
     sqlite.pragma('wal_autocheckpoint = 0')
+    sqlite.pragma(`journal_size_limit = ${DATABASE_WAL_RETAIN_BYTES}`)
     sqlite.pragma('synchronous = NORMAL')
     sqlite.pragma(`busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`)
 

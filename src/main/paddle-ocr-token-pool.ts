@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
-import { queryAll, queryOne, run, runAsync } from './database'
+import { queryAll, queryOne, run, transactionAsync } from './database'
 import {
   getCredentialPublicState,
   readProtectedSetting,
@@ -57,9 +57,42 @@ export interface PaddleOcrTokenLease {
   token: string
 }
 
+interface TokenDispatch {
+  inFlight: number
+  uploading: boolean
+  lastUsed: number
+  queueBusyUntil: number
+  queueBusyStreak: number
+}
+
+type PaddleSubmissionSelection = {
+  kind: 'ready'
+  lease: PaddleOcrTokenLease
+  accepted: () => void
+  release: () => void
+} | {
+  kind: 'waiting'
+  reason: 'queue_busy' | 'rate_limited' | 'uploading'
+  retryAt: number
+}
+
+interface PendingUsage {
+  day: string
+  tokenKey: string
+  model: string
+  pages: number
+  jobId?: string
+}
+
 const runtimeFailures = new Map<string, TokenRuntimeFailure>()
 let activeTokenId: string | null = null
 let runtimeHydrated = false
+const dispatchByToken = new Map<string, TokenDispatch>()
+let dispatchOrder = 0
+const pendingUsage = new Map<string, PendingUsage>()
+let pendingUsageFlush: Promise<void> | undefined
+let pendingUsageTimer: ReturnType<typeof setTimeout> | undefined
+let pendingUsageRetryAt = 0
 
 function sanitizeLabel(value: unknown, fallback: string): string {
   return String(value || '').trim().replace(/[\r\n\t]+/g, ' ').slice(0, 40) || fallback
@@ -109,22 +142,58 @@ function localUsageDay(now = new Date()): string {
   return `${now.getFullYear()}-${month}-${day}`
 }
 
-function usageTokenKey(token: string): string {
+export function paddleOcrTokenKey(token: string): string {
   // The same credential can move from a backup slot to the primary slot.
   return createHash('sha256').update('gujismart:paddle-ocr:usage:').update(token).digest('hex')
 }
 
-export async function recordPaddleOcrResultUsage(lease: PaddleOcrTokenLease, model: string, pages: number): Promise<void> {
+export function flushPendingPaddleOcrUsage(): Promise<void> {
+  if (pendingUsageFlush) return pendingUsageFlush
+  if (pendingUsage.size === 0) return Promise.resolve()
+  if (pendingUsageTimer) clearTimeout(pendingUsageTimer)
+  pendingUsageTimer = undefined
+  const entries = [...pendingUsage.entries()].slice(0, 128)
+  let retryDelay = 50
+  pendingUsageFlush = transactionAsync(() => {
+    for (const [, entry] of entries) {
+      const { day, tokenKey, model, pages, jobId } = entry
+      if (jobId) {
+        if (queryOne('SELECT 1 FROM paddle_ocr_usage_receipts WHERE token_key = ? AND job_id = ?', [tokenKey, jobId])) continue
+        run('INSERT INTO paddle_ocr_usage_receipts (token_key, job_id, counted_at) VALUES (?, ?, ?)', [tokenKey, jobId, Date.now()])
+      }
+      run(
+        'INSERT INTO paddle_ocr_daily_usage (usage_day, token_key, model, pages) VALUES (?, ?, ?, ?) '
+        + 'ON CONFLICT(usage_day, token_key, model) DO UPDATE SET pages = pages + excluded.pages',
+        [day, tokenKey, model, pages],
+      )
+    }
+  }, { maxWaitMs: 2500, activity: false }).then(() => {
+    pendingUsageRetryAt = 0
+    for (const [key, entry] of entries) {
+      if (pendingUsage.get(key) === entry) pendingUsage.delete(key)
+    }
+  }).catch(() => {
+    retryDelay = 5000
+    pendingUsageRetryAt = Date.now() + retryDelay
+  }).finally(() => {
+    pendingUsageFlush = undefined
+    if (pendingUsage.size === 0) return
+    pendingUsageTimer = setTimeout(() => {
+      pendingUsageTimer = undefined
+      void flushPendingPaddleOcrUsage()
+    }, retryDelay)
+    pendingUsageTimer.unref()
+  })
+  return pendingUsageFlush
+}
+
+export async function recordPaddleOcrResultUsage(lease: PaddleOcrTokenLease, model: string, pages: number, jobId?: string): Promise<void> {
   if (!Number.isSafeInteger(pages) || pages <= 0) return
-  try {
-    await runAsync(
-      'INSERT INTO paddle_ocr_daily_usage (usage_day, token_key, model, pages) VALUES (?, ?, ?, ?) '
-      + 'ON CONFLICT(usage_day, token_key, model) DO UPDATE SET pages = pages + excluded.pages',
-      [localUsageDay(), usageTokenKey(lease.token), model, pages],
-      { maxWaitMs: 1500, activity: false },
-    )
-  } catch {
-    console.warn('[PaddleOCR] 无法保存本机用量记录')
+  const tokenKey = paddleOcrTokenKey(lease.token)
+  const key = jobId ? `${tokenKey}:${jobId}` : randomUUID()
+  if (!pendingUsage.has(key)) pendingUsage.set(key, { day: localUsageDay(), tokenKey, model, pages, jobId })
+  while (pendingUsage.has(key) && Date.now() >= pendingUsageRetryAt) {
+    await flushPendingPaddleOcrUsage()
   }
 }
 
@@ -318,6 +387,87 @@ function listUsableTokens(excludedIds: ReadonlySet<string> = new Set()) {
   ))
 }
 
+function tokenDispatch(token: string): TokenDispatch {
+  const key = paddleOcrTokenKey(token)
+  let state = dispatchByToken.get(key)
+  if (!state) {
+    state = { inFlight: 0, uploading: false, lastUsed: 0, queueBusyUntil: 0, queueBusyStreak: 0 }
+    dispatchByToken.set(key, state)
+  }
+  return state
+}
+
+/** A queue refusal cools down this credential while other enabled entries can be tried. */
+export function markPaddleOcrQueueBusy(lease: PaddleOcrTokenLease): number {
+  const state = tokenDispatch(lease.token)
+  state.queueBusyStreak = Math.min(5, state.queueBusyStreak + 1)
+  state.queueBusyUntil = Date.now() + Math.min(60_000, 5000 * 2 ** (state.queueBusyStreak - 1))
+  return state.queueBusyUntil
+}
+
+export function reservePaddleOcrSubmission(excludedIds: ReadonlySet<string>): PaddleSubmissionSelection {
+  const now = Date.now()
+  const tokens = listUsableTokens(excludedIds)
+  if (tokens.length === 0) {
+    const next = getConfiguredTokens().filter((entry) => entry.enabled && !excludedIds.has(entry.id))
+      .map((entry) => getRuntimeFailure(entry.id))
+      .filter((failure) => failure?.status === 'rate_limited')
+    if (next.length) return { kind: 'waiting', reason: 'rate_limited', retryAt: Math.min(...next.map((failure) => failure!.until)) }
+    // Reuse the existing credentials and quota diagnostics.
+    acquirePaddleOcrToken(excludedIds)
+    throw new Error('未找到可调度的 PaddleOCR Token。')
+  }
+  const candidates = tokens.map((lease) => ({ lease, state: tokenDispatch(lease.token) }))
+  const ready = candidates.filter(({ state }) => !state.uploading && state.queueBusyUntil <= now)
+  ready.sort((left, right) => left.state.inFlight - right.state.inFlight || left.state.lastUsed - right.state.lastUsed)
+  const selected = ready[0]
+  if (!selected) {
+    const retryAt = Math.min(...candidates.map(({ state }) => state.uploading ? now + 500 : state.queueBusyUntil))
+    return { kind: 'waiting', reason: candidates.every(({ state }) => state.queueBusyUntil > now) ? 'queue_busy' : 'uploading', retryAt }
+  }
+  const { lease, state } = selected
+  let submitting = true
+  let released = false
+  state.inFlight += 1
+  state.uploading = true
+  state.lastUsed = ++dispatchOrder
+  activeTokenId = lease.id
+  return {
+    kind: 'ready', lease: { id: lease.id, label: lease.label, token: lease.token },
+    accepted() {
+      if (released || !submitting) return
+      submitting = false
+      state.uploading = false
+      state.queueBusyStreak = 0
+      state.queueBusyUntil = 0
+    },
+    release() {
+      if (released) return
+      released = true
+      if (submitting) state.uploading = false
+      state.inFlight -= 1
+    },
+  }
+}
+
+export function findPaddleOcrReceiptToken(tokenKey: string): PaddleOcrTokenLease | undefined {
+  const entry = getConfiguredTokens().find((candidate) => candidate.enabled && paddleOcrTokenKey(candidate.token) === tokenKey)
+  if (!entry) return undefined
+  const { id, label, token } = entry
+  return { id, label, token }
+}
+
+export function trackResumedPaddleOcrJob(lease: PaddleOcrTokenLease): () => void {
+  const state = tokenDispatch(lease.token)
+  state.inFlight += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    state.inFlight -= 1
+  }
+}
+
 function preferNextActiveToken(excludedIds: ReadonlySet<string> = new Set()): void {
   const usable = listUsableTokens(excludedIds)
   if (usable.some((entry) => entry.id === activeTokenId)) return
@@ -351,6 +501,13 @@ export function markPaddleOcrTokenFailure(lease: PaddleOcrTokenLease, error: unk
     preferNextActiveToken(new Set([lease.id]))
   }
   persistRuntimeState()
+}
+
+export function getPaddleOcrDispatchFailureMessage(error: unknown, label: string): string {
+  const status = classifyTokenFailure(error).status
+  if (status === 'quota_exhausted') return `${label} 今日额度已用完，尝试其他可用 Token`
+  if (status === 'rate_limited') return `${label} 遇到飞桨请求限流，尝试其他可用 Token`
+  return `${label} 鉴权失败，尝试其他可用 Token`
 }
 
 export function resetPaddleOcrTokenRuntime(id?: string): void {
@@ -421,7 +578,8 @@ export function getPaddleOcrTokenPoolState(): PaddleOcrTokenPoolState {
   const entries: PaddleOcrTokenPoolEntry[] = configured.map((entry) => {
     const credential = getCredentialPublicState(getCredentialKey(entry.id))
     const failure = getRuntimeFailure(entry.id)
-    const status: PaddleOcrTokenRuntimeStatus = failure?.status || (entry.id === activeTokenId ? 'active' : 'ready')
+    const dispatch = dispatchByToken.get(paddleOcrTokenKey(entry.token))
+    const status: PaddleOcrTokenRuntimeStatus = failure?.status || (entry.id === activeTokenId || dispatch?.inFlight ? 'active' : 'ready')
     return {
       id: entry.id,
       label: entry.label,
@@ -429,7 +587,9 @@ export function getPaddleOcrTokenPoolState(): PaddleOcrTokenPoolState {
       enabled: entry.enabled,
       primary: entry.primary,
       status,
-      todayUsage: todayUsage.get(usageTokenKey(entry.token)) || [],
+      todayUsage: todayUsage.get(paddleOcrTokenKey(entry.token)) || [],
+      inFlight: dispatch?.inFlight || 0,
+      ...(dispatch && dispatch.queueBusyUntil > Date.now() ? { queueBusyUntil: new Date(dispatch.queueBusyUntil).toISOString() } : {}),
       ...(failure && Number.isFinite(failure.until) ? { unavailableUntil: new Date(failure.until).toISOString() } : {}),
       ...(failure?.message ? { lastError: failure.message } : {}),
     }

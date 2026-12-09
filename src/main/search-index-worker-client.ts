@@ -12,6 +12,7 @@ export interface SearchIndexWorkerTask {
   totalCount: number
   completedCount: number
   incremental?: boolean
+  allowFullReindex?: boolean
 }
 
 export interface SearchIndexWorkerProgress {

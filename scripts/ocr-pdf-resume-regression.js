@@ -11,6 +11,8 @@ const databaseStubPath = join(tempRoot, 'database-stub.js')
 const settingsSecurityStubPath = join(tempRoot, 'settings-security-stub.js')
 
 writeFileSync(databaseStubPath, `
+  const receipts = new Map()
+  const usageReceipts = new Set()
   const settings = new Map([
     ['paddleocr_api_key', 'test-token'],
     ['paddleocr_token_pool', JSON.stringify({
@@ -30,6 +32,9 @@ writeFileSync(databaseStubPath, `
 
   exports.queryOne = function queryOne(sql, params) {
     const text = String(sql || '')
+    if (text.includes('FROM paddle_ocr_usage_receipts')) {
+      return usageReceipts.has(JSON.stringify(params)) ? { counted: true } : undefined
+    }
     const key = Array.isArray(params) && params.length > 0
       ? String(params[0])
       : Array.from(settings.keys()).find((item) => text.includes(item))
@@ -38,18 +43,34 @@ writeFileSync(databaseStubPath, `
     }
     return key && settings.has(key) ? { value: settings.get(key) } : null
   }
-  exports.run = () => ({ changes: 1 })
   exports.usageWrites = []
-  exports.runAsync = async (sql, params) => {
+  exports.run = (sql, params) => {
+    if (sql.startsWith('INSERT INTO paddle_ocr_usage_receipts ')) usageReceipts.add(JSON.stringify(params.slice(0, 2)))
     if (sql.startsWith('INSERT INTO paddle_ocr_daily_usage ')) exports.usageWrites.push(params)
+    return { changes: 1 }
   }
+  exports.transactionAsync = async (work) => work()
+  exports.queryAll = (sql, params) => {
+    if (!sql.includes('FROM paddle_ocr_pdf_jobs')) return []
+    const [docId, inputKey, cutoff] = params
+    return [...receipts.values()].filter((row) => row.docId === docId && row.inputKey === inputKey && row.acceptedAt >= cutoff)
+  }
+  exports.runAsync = async (sql, params) => {
+    if (sql.startsWith('INSERT OR IGNORE INTO paddle_ocr_pdf_jobs ')) {
+      const [docId, inputKey, token_key, job_id, chunk_json, acceptedAt] = params
+      receipts.set(JSON.stringify(params.slice(0, 4)), { docId, inputKey, token_key, job_id, chunk_json, acceptedAt })
+    } else if (sql.startsWith('DELETE FROM paddle_ocr_pdf_jobs ')) {
+      receipts.delete(JSON.stringify(params))
+    }
+  }
+  exports.resetUsageReceipts = () => usageReceipts.clear()
   exports.getDataDir = () => ${JSON.stringify(tempRoot)}
 `)
 
 writeFileSync(settingsSecurityStubPath, `
   exports.readProtectedSetting = (key) => key === 'paddleocr_api_key'
     ? 'test-token'
-    : key === 'paddleocr_token:11111111-1111-1111-1111-111111111111'
+    : key === 'paddleocr_token:11111111-1111-1111-1111-111111111111' && process.env.GUJISMART_TEST_SINGLE_OCR_TOKEN !== '1'
     ? 'backup-token'
     : ''
   exports.getCredentialPublicState = () => ({ configured: true, version: 1, state: 'available', last4: 'oken' })
@@ -60,8 +81,8 @@ writeFileSync(settingsSecurityStubPath, `
 writeFileSync(entryPath, `
   const ocr = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'ocr.ts'))})
   const progress = require(${JSON.stringify(join(__dirname, '..', 'src', 'main', 'paddle-pdf-progress.ts'))})
-  const { usageWrites } = require(${JSON.stringify(databaseStubPath)})
-  module.exports = { ocr, usageWrites, progress }
+  const { usageWrites, resetUsageReceipts } = require(${JSON.stringify(databaseStubPath)})
+  module.exports = { ocr, usageWrites, progress, resetUsageReceipts }
 `)
 
 async function buildBundle() {
@@ -80,7 +101,7 @@ async function buildBundle() {
       setup(build) {
         build.onResolve({ filter: /^\.\/database$/ }, (args) => {
           const importer = args.importer.replace(/\\/g, '/')
-          if (importer.endsWith('/src/main/ocr.ts') || importer.endsWith('/src/main/paddle-ocr-token-pool.ts')) {
+          if (['ocr.ts', 'paddle-ocr-token-pool.ts', 'paddle-ocr-pdf-jobs.ts'].some((name) => importer.endsWith('/src/main/' + name))) {
             return { path: databaseStubPath }
           }
           return null
@@ -270,7 +291,6 @@ function installTokenFailoverFetch() {
   const uploads = []
   const submissionTokens = []
   let jobIndex = 0
-  let rejectedPrimaryAfterFirstChunk = false
 
   global.fetch = async (input, init = {}) => {
     const url = String(input)
@@ -280,9 +300,8 @@ function installTokenFailoverFetch() {
       const token = String(new Headers(init.headers).get('authorization') || '').replace(/^Bearer\s+/i, '')
       submissionTokens.push(token)
       const upload = await readUploadedPdf(init.body)
-      if (uploads.length === 1 && token === 'test-token' && !rejectedPrimaryAfterFirstChunk) {
-        rejectedPrimaryAfterFirstChunk = true
-        return new Response(JSON.stringify({ error_code: 429, error_msg: 'daily page quota exceeded' }), { status: 429 })
+      if (token === 'test-token') {
+        return Response.json({ error_code: 12001, error_msg: 'daily page quota exceeded' }, { status: 403 })
       }
       const jobId = `failover-job-${jobIndex}`
       jobIndex += 1
@@ -402,7 +421,7 @@ function installStalledProgressFetch() {
 async function withFastPollTimers(fn) {
   const originalDateNow = Date.now
   const originalSetTimeout = global.setTimeout
-  let fakeNow = 0
+  let fakeNow = originalDateNow()
   Date.now = () => fakeNow
   global.setTimeout = (callback, ms, ...args) => {
     if (ms === 5000) {
@@ -470,11 +489,17 @@ async function runSubmissionSlotScenario(ocr, pdfPath, progress) {
   process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = '2'
   installMockAsyncFetch()
   const mockFetch = global.fetch
-  let started = 0
+  const submissionTokens = []
   let releaseFirstUpload
+  let markParallelUpload
   const firstUpload = new Promise((resolve) => { releaseFirstUpload = resolve })
+  const parallelUpload = new Promise((resolve) => { markParallelUpload = resolve })
   global.fetch = async (url, request = {}) => {
-    if (request.method === 'POST' && ++started === 1) await firstUpload
+    if (request.method === 'POST') {
+      submissionTokens.push(new Headers(request.headers).get('authorization'))
+      if (submissionTokens.length === 1) await firstUpload
+      else markParallelUpload()
+    }
     return mockFetch(url, request)
   }
   const status = progress.createPaddlePdfProgress(2)
@@ -493,12 +518,15 @@ async function runSubmissionSlotScenario(ocr, pdfPath, progress) {
       task.then(() => { throw new Error('PDF finished before observing the second upload wait') }),
       new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error('Upload wait was not reported')), 3000) }),
     ])
-    assert.strictEqual(started, 1)
-    assert.ok(!events.some(({ chunkIndex, pdfStage }) => chunkIndex === 2 && pdfStage === 'uploading'))
     const message = status.describe(Date.now() + 15_000).message
-    assert.ok(message.includes('第 1/2 片 正在上传'))
-    assert.ok(message.includes('第 2/2 片 等待上传通道'))
+    assert.ok(message.includes('等待上传通道'))
     assert.ok(/\d+ 秒/.test(message))
+    await Promise.race([
+      parallelUpload,
+      task.then(() => { throw new Error('PDF finished before the second upload started') }),
+      new Promise((_, reject) => { setTimeout(() => reject(new Error('Second Token upload did not overlap the first')), 4000).unref() }),
+    ])
+    assert.strictEqual(new Set(submissionTokens).size, 2, 'the two overlapping uploads must use different Tokens')
     releaseFirstUpload()
     assert.strictEqual((await task).length, 2)
     assert.ok(events.some(({ chunkIndex, pdfStage }) => chunkIndex === 2 && pdfStage === 'submitted'))
@@ -516,6 +544,7 @@ async function runSubmissionSlotScenario(ocr, pdfPath, progress) {
 async function runQueueBusyFairnessScenario(ocr, pdfPath) {
   const previousConcurrency = process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
   process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = '1'
+  process.env.GUJISMART_TEST_SINGLE_OCR_TOKEN = '1'
   const uploads = installMockAsyncFetch()
   const mockFetch = global.fetch
   const sendOrder = []
@@ -578,6 +607,7 @@ async function runQueueBusyFairnessScenario(ocr, pdfPath) {
     controller.abort()
     releaseSecondJob()
     await Promise.allSettled(tasks)
+    delete process.env.GUJISMART_TEST_SINGLE_OCR_TOKEN
     if (previousConcurrency === undefined) delete process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY
     else process.env.GUJISMART_TEST_OCR_CHUNK_CONCURRENCY = previousConcurrency
   }
@@ -616,6 +646,102 @@ async function runSubmissionReceiptAbortScenario(ocr, pdfPath) {
     { name: 'AbortError' },
   )
   assert.strictEqual(uploads, 1)
+}
+
+async function runPersistedJobScenario(ocr, pdfPath, usageWrites, providerExpires = false) {
+  const uploads = installMockAsyncFetch()
+  const mockFetch = global.fetch
+  let acceptedWith
+  let checkedReceipt = false
+  global.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') acceptedWith = new Headers(options.headers).get('authorization')
+    if (String(url).endsWith('/api/v2/ocr/jobs/job-0')) {
+      checkedReceipt = true
+      assert.ok(acceptedWith)
+      assert.strictEqual(new Headers(options.headers).get('authorization'), acceptedWith)
+      if (providerExpires) return Response.json({ error_code: 11002, error_msg: '任务已过期' }, { status: 400 })
+    }
+    return mockFetch(url, options)
+  }
+
+  const controller = new AbortController()
+  const saved = []
+  const options = {
+    fallbackPageCount: 5,
+    receiptDocumentId: 'receipt-fixture',
+    collectChunkResults: false,
+    onChunkComplete: ({ sourcePageIndexes, results }) => { saved.push({ sourcePageIndexes, results }) },
+  }
+  await assert.rejects(ocr.recognizePdfAsync(pdfPath, (event) => {
+    if (event.pdfStage === 'submitted') controller.abort()
+  }, { ...options, signal: controller.signal, targetPageNums: [1, 2, 3] }), { name: 'AbortError' })
+  assert.strictEqual(uploads.length, 1)
+  assert.strictEqual(checkedReceipt, false)
+  assert.strictEqual(saved.length, 0)
+
+  const initialUsageWrites = usageWrites.length
+  const resume = () => ocr.recognizePdfAsync(pdfPath, undefined, { ...options, targetPageNums: [2, 3] })
+  if (providerExpires) {
+    await assert.rejects(resume(), /原任务已失效或失败/)
+    assert.ok(checkedReceipt)
+    assert.strictEqual(uploads.length, 1)
+    await resume()
+    assert.strictEqual(uploads.length, 2, 'a subsequent repair may submit after the provider expires the old job')
+  } else {
+    await resume()
+    assert.ok(checkedReceipt)
+    assert.strictEqual(uploads.length, 1, 'recovery must not pay for a second upload')
+  }
+  assert.deepStrictEqual(saved.map((chunk) => chunk.sourcePageIndexes), [[1, 2]])
+  assert.deepStrictEqual(saved[0].results.map((result) => result.markdown), ['page 2', 'page 3'])
+  assert.strictEqual(usageWrites.length, initialUsageWrites + 1)
+}
+
+async function runBusyTokenSwitchScenario(ocr, pdfPath) {
+  const uploads = installMockAsyncFetch()
+  const mockFetch = global.fetch
+  const submissions = []
+  global.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') {
+      submissions.push(new Headers(options.headers).get('authorization'))
+      if (submissions.length === 1) {
+        return Response.json({ error_code: 10010, error_msg: '任务提交队列已满' }, { status: 400 })
+      }
+    }
+    return mockFetch(url, options)
+  }
+  const results = await ocr.recognizePdfAsync(pdfPath, undefined, { targetPageNums: [1] })
+  assert.strictEqual(results[0].markdown, 'page 1')
+  assert.strictEqual(uploads.length, 1)
+  assert.strictEqual(submissions.length, 2)
+  assert.strictEqual(new Set(submissions).size, 2, '10010 queue pressure on one Token must not block the other')
+}
+
+async function runAlignedPartialResultScenario(ocr, pdfPath, aligned) {
+  const uploads = installMockAsyncFetch()
+  const mockFetch = global.fetch
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('mock://result/')) return mockFetch(url, options)
+    const first = { markdown: 'page 1' }
+    const last = { markdown: 'page 5' }
+    return Response.json({ layoutParsingResults: aligned ? [first, null, last] : [first, last] })
+  }
+  const chunks = []
+  await assert.rejects(ocr.recognizePdfAsync(pdfPath, undefined, {
+    fallbackPageCount: 5,
+    targetPageNums: [1, 3, 5],
+    preferSelectedPagePdf: true,
+    receiptDocumentId: 'partial-result-fixture',
+    collectChunkResults: false,
+    onChunkComplete: (chunk) => { chunks.push(chunk) },
+  }), /需要补跑/)
+  assert.strictEqual(uploads.length, 1, 'an incomplete result should hand off to targeted repair')
+  if (aligned) {
+    assert.deepStrictEqual(chunks.map((chunk) => chunk.sourcePageIndexes), [[0, 4]])
+    assert.deepStrictEqual(chunks[0].results.map((result) => result.markdown), ['page 1', 'page 5'])
+  } else {
+    assert.strictEqual(chunks.length, 0, 'with positions missing, results cannot be safely assigned to pages')
+  }
 }
 
 async function runRegressingProgressScenario(ocr, pdfPath) {
@@ -697,7 +823,7 @@ async function runStalledProgressScenario(ocr, pdfPath) {
       model: 'PaddleOCR-VL-1.6',
       targetPageNums: [1],
     })),
-    /停止自动重提以避免重复计费/,
+    { name: 'PaddleOcrPendingJobError' },
   )
   assert.strictEqual(state.uploads, 1, 'an unresolved accepted job must not be submitted repeatedly')
 }
@@ -925,8 +1051,9 @@ async function runTokenFailoverChunkResumeScenario(ocr, pdfPath, usageWrites) {
 
   assert.strictEqual(results.length, 205)
   assert.deepStrictEqual(uploads.map((upload) => upload.pageCount), [100, 100, 5])
-  assert.deepStrictEqual(uploads.map((upload) => upload.token), ['test-token', 'backup-token', 'backup-token'])
-  assert.deepStrictEqual(submissionTokens, ['test-token', 'test-token', 'backup-token', 'backup-token'])
+  assert.deepStrictEqual(uploads.map((upload) => upload.token), ['backup-token', 'backup-token', 'backup-token'])
+  assert.strictEqual(submissionTokens.filter((token) => token === 'test-token').length, 1)
+  assert.strictEqual(submissionTokens.length, 4)
   assert.deepStrictEqual(chunks.map((chunk) => chunk.pageCount), [100, 100, 5])
   assert.deepStrictEqual(chunks.map((chunk) => chunk.sourcePageIndexes[0]), [0, 100, 200])
   const usage = usageWrites.slice(initialWriteCount)
@@ -935,8 +1062,7 @@ async function runTokenFailoverChunkResumeScenario(ocr, pdfPath, usageWrites) {
     ['PaddleOCR-VL-1.6', 100],
     ['PaddleOCR-VL-1.6', 5],
   ], 'only the accepted jobs should record usage after quota failover')
-  assert.notStrictEqual(usage[0][1], usage[1][1])
-  assert.strictEqual(usage[1][1], usage[2][1], 'results after failover must be attributed to the backup Token')
+  assert.strictEqual(new Set(usage.map((entry) => entry[1])).size, 1, 'results must be attributed to the backup Token')
 }
 
 async function runPaddle18Scenario(ocr, pdfPath, usageWrites) {
@@ -944,6 +1070,7 @@ async function runPaddle18Scenario(ocr, pdfPath, usageWrites) {
   const endpoint = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs'
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=', 'base64')
   const uploads = []
+  const authByJob = new Map()
   let imagePolls = 0
   let imageDownloads = 0
   global.fetch = async (input, init = {}) => {
@@ -952,7 +1079,8 @@ async function runPaddle18Scenario(ocr, pdfPath, usageWrites) {
       const file = init.body.get('file')
       const pdf = file.type === 'application/pdf'
       const jobId = pdf ? 'pdf' : 'image'
-      assert.strictEqual(init.headers.Authorization, 'Bearer test-token')
+      assert.ok(['Bearer test-token', 'Bearer backup-token'].includes(init.headers.Authorization))
+      authByJob.set(jobId, init.headers.Authorization)
       assert.strictEqual(init.body.get('model'), 'PaddleOCR-VL-1.8', 'the saved retired model must use 1.8')
       const settings = JSON.parse(init.body.get('optionalPayload'))
       assert.strictEqual(settings.useLayoutDetection, true)
@@ -971,8 +1099,8 @@ async function runPaddle18Scenario(ocr, pdfPath, usageWrites) {
       return Response.json({ code: 0, data: { jobId } })
     }
     if (url === `${endpoint}/image` || url === `${endpoint}/pdf`) {
-      assert.strictEqual(init.headers.Authorization, 'Bearer test-token')
       const jobId = url.split('/').at(-1)
+      assert.strictEqual(init.headers.Authorization, authByJob.get(jobId))
       if (jobId === 'image' && imagePolls++ === 0) return Response.json({ code: 12002 }, { status: 429 })
       return Response.json({ code: 0, data: { state: 'done', resultUrl: { jsonUrl: `mock://result/${jobId}` } } })
     }
@@ -1018,13 +1146,21 @@ async function run() {
   await createTestPdf(paddle18PdfPath, 1)
   await createTestPdf(mixedPdfPath, 30)
   await buildBundle()
-  const { ocr, usageWrites, progress } = require(bundlePath)
+  const { ocr, usageWrites, progress, resetUsageReceipts } = require(bundlePath)
   await runSubmissionSlotScenario(ocr, pdfPath, progress)
   await runQueueBusyFairnessScenario(ocr, pdfPath)
   await runSelectedPagePdfScenario(ocr, mixedPdfPath)
   await runSubmissionReceiptAbortScenario(ocr, pdfPath)
   await runPaddle18Scenario(ocr, paddle18PdfPath, usageWrites)
+  resetUsageReceipts()
   await runResumeScenario(ocr, pdfPath, usageWrites)
+  resetUsageReceipts()
+  await runPersistedJobScenario(ocr, pdfPath, usageWrites)
+  resetUsageReceipts()
+  await runPersistedJobScenario(ocr, pdfPath, usageWrites, true)
+  await runAlignedPartialResultScenario(ocr, pdfPath, true)
+  await runAlignedPartialResultScenario(ocr, pdfPath, false)
+  await runBusyTokenSwitchScenario(ocr, pdfPath)
   await runRegressingProgressScenario(ocr, pdfPath)
   await runSlowTailReuseScenario(ocr, pdfPath)
   await runSlowTailReuseScenario(ocr, pdfPath, true)

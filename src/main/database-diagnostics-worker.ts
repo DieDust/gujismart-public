@@ -1,8 +1,10 @@
 import Database from 'better-sqlite3'
 import { parentPort } from 'worker_threads'
+import { statSync } from 'fs'
 import { getErrorMessage } from '../shared/errors'
 import { setPayloadDataDir } from './page-payload-files'
 import { getPagePayloadStorageStatsForDatabase } from './page-payload-statistics'
+import { DATABASE_WAL_RETAIN_BYTES } from './database-wal-settings'
 import type {
   DatabaseCheckpointWorkerResult,
   DatabaseCheckpointWorkerTask,
@@ -43,6 +45,7 @@ parentPort.on('message', (message: DatabaseDiagnosticsWorkerMessage) => {
     if (message.type === 'checkpointDatabase') {
       sqlite = new Database(message.task.dbFilePath, { fileMustExist: true })
       sqlite.pragma('busy_timeout = 0')
+      sqlite.pragma(`journal_size_limit = ${DATABASE_WAL_RETAIN_BYTES}`)
       const rows = sqlite.pragma(`wal_checkpoint(${message.task.mode})`) as Array<{
         busy?: number
         log?: number
@@ -53,6 +56,13 @@ parentPort.on('message', (message: DatabaseDiagnosticsWorkerMessage) => {
         busy: Number(row.busy || 0),
         logFrames: Number(row.log || 0),
         checkpointedFrames: Number(row.checkpointed || 0),
+      }
+      // An active reader may leave uncheckpointed frames even when PASSIVE
+      // reports busy=0. Try truncation only after the existing frames drain.
+      if (message.task.trimRetainedWal && message.task.mode === 'PASSIVE' && result.busy === 0
+        && result.logFrames >= 0 && result.logFrames === result.checkpointedFrames
+        && (statSync(`${message.task.dbFilePath}-wal`, { throwIfNoEntry: false })?.size || 0) > DATABASE_WAL_RETAIN_BYTES) {
+        sqlite.pragma('wal_checkpoint(TRUNCATE)')
       }
       parentPort?.postMessage({ type: 'checkpointResult', result })
       return

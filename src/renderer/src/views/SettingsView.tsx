@@ -2619,7 +2619,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
         飞桨的标准额度为每账号、每模型每日 20,000 页，同账号的 Token 共用额度。登录飞桨后点「API」可查看实际用量和上限。
       </Text>
       <Text type="secondary">
-        本机今日用量按本版本成功收到的识别结果统计{paddleOcrTokenPool.usageDay ? `（${paddleOcrTokenPool.usageDay}）` : ''}。
+        本机今日用量按收到的飞桨结果统计{paddleOcrTokenPool.usageDay ? `（${paddleOcrTokenPool.usageDay}）` : ''}。实际计费页数请查看飞桨的 API 页面。
       </Text>
       <List
         size="small"
@@ -2653,7 +2653,14 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               ]}
             >
               <List.Item.Meta
-                title={<Space size={8} wrap><Text>{entry.label}</Text><Tag color={status.color}>{status.label}</Tag></Space>}
+                title={(
+                  <Space size={8} wrap>
+                    <Text>{entry.label}</Text>
+                    <Tag color={status.color}>{status.label}</Tag>
+                    {entry.enabled && entry.queueBusyUntil && <Tag color="gold">飞桨队列繁忙</Tag>}
+                    {Boolean(entry.inFlight) && <Text type="secondary">{entry.inFlight} 个在途</Text>}
+                  </Space>
+                )}
                 description={(
                   <Space direction="vertical" size={3}>
                     <Text type="secondary">
@@ -2678,7 +2685,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             <Input suffix={<Button type="text" size="small" loading={paddleOcrModelsLoading} onClick={() => void fetchPaddleOcrModelOptions()}>拉取</Button>} />
           </AutoComplete>
         </Form.Item>
-        <Form.Item label="PDF OCR 并发数" name="ocr_async_pdf_chunk_concurrency" extra="同时处理的飞桨 PDF 任务上限，默认 2。飞桨队列繁忙时暂缓提交，已受理的任务继续查询进度。">
+        <Form.Item label="PDF OCR 并发数" name="ocr_async_pdf_chunk_concurrency" extra="所有 Token 合计的飞桨 PDF 在途任务上限，默认 2。可用 Token 会分担任务，队列繁忙的 Token 会暂缓接收新任务。">
           <InputNumber min={1} max={8} style={{ width: '100%' }} />
         </Form.Item>
         <Form.Item label="超大 PDF 同时处理数" name="ocr_heavy_pdf_document_concurrency" extra="仅限制超过 200 MB 或 1000 页的扫描件；同时仍受“批大小”总上限约束。">

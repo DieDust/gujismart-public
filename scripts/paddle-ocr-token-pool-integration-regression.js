@@ -91,6 +91,14 @@ async function run() {
       { model: previousModel, pages: 6 },
       { model: currentModel, pages: 15 },
     ], 'multiple models must keep separate totals for today')
+    await Promise.all([
+      modules.pool.recordPaddleOcrResultUsage(first, currentModel, 4, 'dedup-fixture'),
+      modules.pool.recordPaddleOcrResultUsage(first, currentModel, 4, 'dedup-fixture'),
+    ])
+    assert.deepStrictEqual(modules.pool.getPaddleOcrTokenPoolState().entries[0].todayUsage, [
+      { model: previousModel, pages: 6 },
+      { model: currentModel, pages: 19 },
+    ], 'reading the same accepted job again must not count its pages twice')
 
     // Provider queue backpressure is shared by the service, not a Token failure.
     const queueBusyError = Object.assign(new Error('Async OCR submit failed, status 400: 任务提交队列已满，请稍后重试'), { status: 400, code: 10010 })

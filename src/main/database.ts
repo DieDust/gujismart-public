@@ -14,6 +14,7 @@ import {
 import { setPayloadDataDir } from './page-payload-files'
 import { ensureSearchIndexDirtyPages } from './search-index-dirty-pages'
 import { withStartupPhaseSync } from './startup-timing'
+import { DATABASE_WAL_RETAIN_BYTES } from './database-wal-settings'
 import {
   isDatabaseDiagnosticsWorkerAvailable,
   runDatabaseCheckpointWorkerTask,
@@ -832,6 +833,26 @@ CREATE TABLE IF NOT EXISTS paddle_ocr_daily_usage (
   pages INTEGER NOT NULL CHECK (pages > 0),
   PRIMARY KEY (usage_day, token_key, model)
 );
+
+CREATE TABLE IF NOT EXISTS paddle_ocr_usage_receipts (
+  token_key TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  counted_at INTEGER NOT NULL,
+  PRIMARY KEY (token_key, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_paddle_ocr_usage_receipts_age ON paddle_ocr_usage_receipts(counted_at);
+
+CREATE TABLE IF NOT EXISTS paddle_ocr_pdf_jobs (
+  doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  input_key TEXT NOT NULL,
+  token_key TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  chunk_json TEXT NOT NULL,
+  accepted_at INTEGER NOT NULL,
+  PRIMARY KEY (token_key, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_paddle_ocr_pdf_jobs_document ON paddle_ocr_pdf_jobs(doc_id, input_key, accepted_at);
+CREATE INDEX IF NOT EXISTS idx_paddle_ocr_pdf_jobs_age ON paddle_ocr_pdf_jobs(accepted_at);
 
 CREATE TABLE IF NOT EXISTS translation_glossaries (
   id TEXT PRIMARY KEY,
@@ -3433,6 +3454,7 @@ export async function initDatabase(): Promise<void> {
     // SQLite's automatic WAL checkpoint runs synchronously on the committing
     // connection. On a large upgrade this can freeze Electron before first paint.
     database.pragma('wal_autocheckpoint = 0')
+    database.pragma(`journal_size_limit = ${DATABASE_WAL_RETAIN_BYTES}`)
     database.pragma('synchronous = NORMAL')
     database.pragma(`busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`)
     // Large libraries hold multi-GB databases; the SQLite defaults (~2MB page
@@ -3781,6 +3803,7 @@ export function scheduleDatabaseSave(options?: { minDelayMs?: number }): void {
     deferredDatabaseCheckpointPromise = runDatabaseCheckpointWorkerTask({
       dbFilePath: checkpointPath,
       mode: 'PASSIVE',
+      trimRetainedWal: Atomics.load(foregroundDatabaseWriterState, 0) === 0,
     }).then((result) => {
       if (result.busy === 0) lastDatabaseCheckpointAt = Date.now()
     }).catch((error: unknown) => {

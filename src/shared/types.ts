@@ -696,6 +696,8 @@ export interface PaddleOcrTokenPoolEntry {
   primary: boolean
   status: PaddleOcrTokenRuntimeStatus
   todayUsage: PaddleOcrTokenModelUsage[]
+  inFlight?: number
+  queueBusyUntil?: string
   unavailableUntil?: string
   lastError?: string
 }

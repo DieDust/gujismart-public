@@ -1848,7 +1848,8 @@ function shouldShowDocumentErrorMessage(doc: DocumentItem, info?: OcrProgressInf
 function shouldShowDocumentReviewMessage(doc: DocumentItem, info?: OcrProgressInfo): boolean {
   if (!doc.error_message) return false
   if (isActiveOcrProgress(info)) return false
-  return doc.ocr_status === 'completed' && doc.import_status === 'processed'
+  return (doc.ocr_status === 'completed' && doc.import_status === 'processed')
+    || (doc.ocr_status === 'pending' && doc.import_status === 'stored')
 }
 
 function renderDocumentHealthTags(doc: DocumentItem) {

@@ -148,7 +148,8 @@ assert(
 
 assert(
   libraryViewSource.includes('function shouldShowDocumentReviewMessage')
-    && libraryViewSource.includes("return doc.ocr_status === 'completed' && doc.import_status === 'processed'")
+    && libraryViewSource.includes("doc.ocr_status === 'completed' && doc.import_status === 'processed'")
+    && libraryViewSource.includes("doc.ocr_status === 'pending' && doc.import_status === 'stored'")
     && libraryViewSource.includes('if (shouldShowDocumentReviewMessage(doc, info)) return false')
     && libraryViewSource.includes('patch.error_message = data.errorMessage || null')
     && libraryViewSource.includes('{doc.error_message}')

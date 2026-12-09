@@ -12,6 +12,7 @@ export interface DatabaseDiagnosticsWorkerTask {
 export interface DatabaseCheckpointWorkerTask {
   dbFilePath: string
   mode: 'PASSIVE' | 'TRUNCATE'
+  trimRetainedWal?: boolean
 }
 
 export interface DatabaseCheckpointWorkerResult {

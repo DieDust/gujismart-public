@@ -9,6 +9,8 @@ import { autoCleanupPdfAssetsIfEnabled, restorePdfAssetForDocument } from '../pd
 import { getPdfInfo } from '../pdf-info'
 import { analyzePdfTextLayer } from '../pdf-preflight'
 import { createPaddlePdfProgress } from '../paddle-pdf-progress'
+import { hasPendingPaddlePdfJob, pruneOldPaddleOcrReceipts } from '../paddle-ocr-pdf-jobs'
+import { flushPendingPaddleOcrUsage } from '../paddle-ocr-token-pool'
 import { allowFileAccessPath } from '../file-access'
 import { markLibraryStateCacheDirty } from '../library-state-cache'
 import { recomputeLiteraturePageMap, recomputeLiteraturePageMapAsync } from '../literature-page-map'
@@ -34,6 +36,7 @@ import {
   recognizePdfAsync,
   recognizeTraditional,
   normalizePageResult,
+  PaddleOcrPendingJobError,
   mapClockwiseOcrResultToSourcePage,
   shouldUseAsyncPdfOcr,
 } from '../ocr'
@@ -53,6 +56,7 @@ import {
   createLegacyBatchTask,
   failLegacyBatchItem,
   forgetLegacyBatchClaim,
+  hasActiveLegacyBatchClaim,
   releaseAllLegacyBatchClaims,
   releaseLegacyBatchItem,
   startLegacyBatchItem,
@@ -70,6 +74,7 @@ import {
   completeTaskItem,
   failTaskItem,
   heartbeatTaskLease,
+  recoverExpiredOcrTaskLeases,
   releaseTaskItemLease,
 } from '../task-scheduler'
 import { applyCjkTextRenderFallback } from '../../shared/pdf-text-render-fallback'
@@ -121,6 +126,7 @@ const OCR_SINGLE_PAGE_RETRY_TIMEOUT_MS = 75 * 1000
 const OCR_STATUS_EVENT_THROTTLE_MS = 250
 const OCR_SLOW_STEP_MS = 800
 const OCR_CANCELED_MESSAGE = 'OCR 已取消'
+const OCR_SHUTDOWN_PAUSED_MESSAGE = '应用退出时 OCR 已暂停，可继续识别'
 /** One book hung too long — free the slot and continue the rest of the batch. */
 const OCR_DOCUMENT_TIMEOUT_MESSAGE = '单本 OCR 超时，已保存的页面可在重试时继续使用'
 const DEFAULT_OCR_DOCUMENT_TIMEOUT_MINUTES = 45
@@ -276,6 +282,7 @@ let autoMetadataQueue = Promise.resolve()
 let ocrFinalizeTimer: ReturnType<typeof setTimeout> | null = null
 let ocrFinalizeRunning = false
 let ocrRuntimeShuttingDown = false
+let ocrMaintenanceTimer: ReturnType<typeof setTimeout> | undefined
 
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -542,15 +549,18 @@ function markDocumentOcrTimedOut(event: OcrStatusEvent, docId: string, pageCount
   const minutes = timeoutMs > 0 ? Math.round(timeoutMs / 60_000) : DEFAULT_OCR_DOCUMENT_TIMEOUT_MINUTES
   const saved = readSavedOcrPageProgress([safeDocId]).get(safeDocId)
   const savedMessage = saved?.totalPages ? `，已保存 ${saved.completedPages}/${saved.totalPages} 页` : ''
-  const message = `${OCR_DOCUMENT_TIMEOUT_MESSAGE}（已等待约 ${minutes} 分钟${savedMessage}）`
+  const hasCloudJob = hasPendingPaddlePdfJob(safeDocId)
+  const status = hasCloudJob ? 'pending' : 'error'
+  const reason = hasCloudJob ? 'OCR 已暂停，继续时会查询飞桨原任务' : OCR_DOCUMENT_TIMEOUT_MESSAGE
+  const message = `${reason}（已等待约 ${minutes} 分钟${savedMessage}）`
   run(
     `UPDATE documents
-     SET ocr_status = 'error',
+     SET ocr_status = ?,
          import_status = CASE WHEN COALESCE(import_status, '') = 'processing' THEN 'stored' ELSE import_status END,
          error_message = ?,
          updated_at = ?
      WHERE id = ?`,
-    [message.slice(0, 1000), new Date().toISOString(), safeDocId],
+    [status, message.slice(0, 1000), new Date().toISOString(), safeDocId],
   )
   run(
     "UPDATE pages SET ocr_status = 'pending' WHERE doc_id = ? AND ocr_status IN ('queued', 'processing')",
@@ -559,8 +569,8 @@ function markDocumentOcrTimedOut(event: OcrStatusEvent, docId: string, pageCount
   scheduleDatabaseSave()
   emitOcrStatus(event, {
     docId: safeDocId,
-    status: 'error',
-    phase: 'error',
+    status,
+    phase: hasCloudJob ? 'completed' : 'error',
     ...saved,
     progress: saved?.progress ?? 0,
     message,
@@ -734,9 +744,30 @@ export function isDocumentOcrScheduled(docId: string): boolean {
   return activeOcrTasks.has(docId) || queuedOcrDocIds.has(docId)
 }
 
+function scheduleOcrMaintenance(delayMs: number): void {
+  if (ocrMaintenanceTimer || ocrRuntimeShuttingDown) return
+  ocrMaintenanceTimer = setTimeout(async () => {
+    ocrMaintenanceTimer = undefined
+    if (ocrRuntimeShuttingDown) return
+    let recovered = 0
+    try {
+      recovered = await recoverExpiredOcrTaskLeases({
+        isLive: (docId, jobId, legacyItemId) => isDocumentOcrScheduled(docId)
+          || activeImportAutoOcrRuns.has(jobId) || Boolean(legacyItemId && hasActiveLegacyBatchClaim(legacyItemId)),
+      })
+      if (recovered < 64 && !ocrRuntimeShuttingDown) await pruneOldPaddleOcrReceipts()
+    } catch (error) {
+      if (!ocrRuntimeShuttingDown) console.warn('[OCR] Could not complete queue maintenance', error)
+    }
+    scheduleOcrMaintenance(recovered === 64 ? 2500 : 10 * 60_000)
+  }, delayMs)
+  ocrMaintenanceTimer.unref()
+}
+
 export async function shutdownOcrRuntime(timeoutMs = 3000): Promise<void> {
   if (ocrRuntimeShuttingDown) return
   ocrRuntimeShuttingDown = true
+  if (ocrMaintenanceTimer) clearTimeout(ocrMaintenanceTimer)
 
   if (ocrFinalizeTimer) {
     clearTimeout(ocrFinalizeTimer)
@@ -770,6 +801,7 @@ export async function shutdownOcrRuntime(timeoutMs = 3000): Promise<void> {
   }
   await waitForOcrShutdown(activeDoneTasks, timeoutMs)
   releaseAllLegacyBatchClaims()
+  await flushPendingPaddleOcrUsage()
 }
 
 function isJsonRecord(value: unknown): value is JsonRecord {
@@ -5691,6 +5723,7 @@ function updateDocumentStatusFromPages(
 }
 
 function updateDocumentCanceledStatus(docId: string): void {
+  if (timedOutOcrDocIds.has(docId) && !canceledOcrDocIds.has(docId) && !ocrRuntimeShuttingDown) return
   const stats = summarizeDocumentOcrPages(docId)
   const completed = isOcrPageSummaryComplete(stats)
   const settledWithReviewPages = hasOcrReviewPages(stats)
@@ -5700,7 +5733,7 @@ function updateDocumentCanceledStatus(docId: string): void {
     ? null
     : settledWithReviewPages
       ? getDocumentOcrReviewMessage(docId).slice(0, 1000)
-      : OCR_CANCELED_MESSAGE
+      : ocrRuntimeShuttingDown ? OCR_SHUTDOWN_PAUSED_MESSAGE : OCR_CANCELED_MESSAGE
   run(
     'UPDATE documents SET ocr_status = ?, import_status = ?, error_message = ?, updated_at = ? WHERE id = ?',
     [nextStatus, importStatus, errorMessage, new Date().toISOString(), docId],
@@ -6683,6 +6716,8 @@ async function processDocumentOcr(
           targetPageNums,
           fallbackPageCount,
           collectChunkResults: false,
+          receiptDocumentId: docId,
+          freshRun: forceFullRerun && attempt === 1,
           onChunkComplete: async (chunk) => {
             throwIfOcrCanceled(signal)
             pages = await ensurePageRecordsIfNeeded(docId, pages, Math.max(pages.length, chunk.totalPages))
@@ -7145,6 +7180,11 @@ async function processDocumentOcr(
         return { success: false, errorMessage: OCR_CANCELED_MESSAGE }
       }
       lastErrorMessage = formatOcrError(error)
+      if (error instanceof PaddleOcrPendingJobError) {
+        resetTransientOcrPagesForContinuation(docId)
+        updateDocumentStatus(docId, 'pending', 'stored', lastErrorMessage)
+        return { success: false, errorMessage: lastErrorMessage }
+      }
       const canRetry = attempt < maxAttempts && isRetryableOcrError(error)
       console.error(`[OCR] Document OCR failed: ${docId} (attempt ${attempt}/${maxAttempts})`, error)
       if (canRetry) {
@@ -7612,6 +7652,7 @@ export function startAllResumableImportAutoOcrTasks(sender: Electron.WebContents
 }
 
 export function registerOcrIpc(): void {
+  scheduleOcrMaintenance(15_000)
   ipcMain.handle('ocr:createImportAutoTask', async (_event, options: ImportAutoOcrTaskCreateOptions) => {
     const task = createImportAutoOcrTask(options)
     const config = getImportAutoOcrTaskConfig(task.id)

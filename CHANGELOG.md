@@ -1,5 +1,23 @@
 # 更新日志 / Changelog
 
+## 1.2.39 - 2026-12-09
+
+### 中文
+
+- 批量 OCR 在可用 Token 之间分配新分片。飞桨拒绝受理时，短暂延后该 Token 的提交，并用其他可用 Token 接力。
+- 已受理的 PDF 任务记录到本机。续跑会先查询原任务，保留已保存的文字和校对。任务失效后只补还缺结果的页面。
+- 识别进度区分等待上传、飞桨排队、正在识别、结果待取回和保存。自动检查过期的 OCR 租约，应用退出时将可恢复的识别标为暂停。
+- OCR 保存期间暂缓全文索引的全量重建。飞桨本机用量按任务去重，数据库空闲时回收过大的 WAL 文件。
+- Windows x64 提供 `GujiSmart-1.2.39-Setup-x64.exe` 安装版和 `GujiSmart-1.2.39-Portable-x64.exe` 便携版。升级沿用现有文献库和校对内容。
+
+### English
+
+- Distribute new OCR chunks across available Tokens. When PaddleOCR declines a submission, back off for that Token and try another available one.
+- Persist accepted PDF jobs locally. Resuming checks the original job first and retains saved text and proofreading. Expired jobs only require further OCR for missing pages.
+- Show separate stages for upload, provider queueing, recognition, result retrieval, and saving. Check expired OCR leases and mark resumable work as paused when the app exits.
+- Defer full-text index rebuilds during OCR writes. Count locally received OCR pages once per provider job and reclaim oversized WAL files when the database is idle.
+- Windows x64 builds include `GujiSmart-1.2.39-Setup-x64.exe` and `GujiSmart-1.2.39-Portable-x64.exe`. Upgrades retain the existing library and proofreading.
+
 ## 1.2.38 - 2026-12-07
 
 ### 中文

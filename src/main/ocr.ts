@@ -10,11 +10,17 @@ import { decodeOcrHtmlEntities as decodeHtmlEntities } from '../shared/ocr-html-
 import { ensureOcrResultIr } from '../shared/ocr-ir'
 import { resolvePaddleOcrModel } from '../shared/paddle-ocr-models'
 import { getPaddlePdfProviderStage, type PaddlePdfStage } from './paddle-pdf-progress'
+import { finishPaddlePdfJob, getPaddlePdfJobScope, listPaddlePdfJobReceipts, rememberPaddlePdfJob, type PaddlePdfJobReceipt } from './paddle-ocr-pdf-jobs'
 import {
-  acquirePaddleOcrToken,
+  findPaddleOcrReceiptToken,
+  getPaddleOcrDispatchFailureMessage,
   isPaddleOcrTokenFailure,
+  markPaddleOcrQueueBusy,
   markPaddleOcrTokenFailure,
+  paddleOcrTokenKey,
   recordPaddleOcrResultUsage,
+  reservePaddleOcrSubmission,
+  trackResumedPaddleOcrJob,
   type PaddleOcrTokenLease,
 } from './paddle-ocr-token-pool'
 import type { OcrBoundingBox, OcrProfile, OcrRecognizeLayoutBlock, OcrRecognizeResult, OcrRecognizeWordResult, OcrSecondPass, PageOcrOptions } from '../shared/types'
@@ -173,12 +179,13 @@ const MAX_ASYNC_PDF_CHUNK_CONCURRENCY = 8
 const DEFAULT_HEAVY_PDF_DOCUMENT_CONCURRENCY = 2
 const MAX_ASYNC_OCR_RESULT_ATTEMPTS = 3
 const ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX = '[async_pdf_incomplete_chunk]'
-const ASYNC_PDF_RELIABILITY_MODE_COOLDOWN_MS = 10 * 60 * 1000
+const ASYNC_PDF_PRESSURE_RECOVERY_MS = 60_000
+const ASYNC_PDF_SUCCESSES_TO_RECOVER = 5
 const MAX_RETRY_ATTEMPTS = 4
 const ASYNC_OCR_QUEUE_BUSY_RETRY_ATTEMPTS = 60
 const ASYNC_OCR_QUEUE_BUSY_MAX_WAIT_MS = 30 * 60 * 1000
 const ASYNC_PDF_SUBMIT_MIN_INTERVAL_MS = 750
-const ASYNC_PDF_RELIABILITY_SUBMIT_MIN_INTERVAL_MS = 5000
+const MAX_ASYNC_SUBMISSION_CONCURRENCY = 4
 const DEFAULT_OCR_UPLOAD_TIMEOUT_SECONDS = 3600
 const MAX_OCR_UPLOAD_TIMEOUT_SECONDS = 86400
 const DEFAULT_OCR_MAX_IMAGE_SIDE = 2200
@@ -189,9 +196,8 @@ const OCR_LOCAL_IMAGE_COORDINATE_ALIGNMENT_VERSION = 1
 const ASYNC_PDF_MAX_FILE_SIZE = 50 * 1024 * 1024
 const ASYNC_PDF_TARGET_CHUNK_SIZE = 49 * 1024 * 1024
 const ASYNC_PDF_HEAVY_TARGET_CHUNK_SIZE = 32 * 1024 * 1024
-// The official hosted API only processes the first 100 pages of one submitted
-// file. This boundary also lets a failed chunk switch tokens without re-running
-// chunks whose results have already been persisted.
+// Keep local chunks small enough to save progress quickly and retry only the
+// affected pages when a provider job fails.
 const ASYNC_PDF_MAX_PAGES_PER_JOB = 100
 const PDF_LIB_CHUNK_PLAN_MAX_FILE_SIZE = ASYNC_PDF_MAX_FILE_SIZE
 const ASYNC_POLL_MIN_INTERVAL_MS = 1200
@@ -390,6 +396,8 @@ function createAdaptiveLimiter(getConcurrency: () => number) {
 
   return {
     acquire,
+    wake: drain,
+    get activeCount() { return activeCount },
     async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       const release = await acquire(signal)
       try {
@@ -403,17 +411,12 @@ function createAdaptiveLimiter(getConcurrency: () => number) {
 }
 
 const asyncPollLimit = createLimiter(16)
-let asyncPdfReliabilityModeUntil = 0
+let asyncPdfPressure = 0
+let asyncPdfPressureChangedAt = 0
+let asyncPdfSuccessfulChunks = 0
 let asyncPdfNextSubmitAt = 0
-let asyncPaddleSubmissionPausedUntil = 0
-let asyncPaddleQueueBusyStreak = 0
-// Serialize only the short job-creation stage. Accepted jobs may still process
-// concurrently under asyncPdfJobLimit, but large batches cannot burst 20 POSTs
-// into the provider queue at once.
-const asyncSubmitLimit = createAdaptiveLimiter(() => 1)
-const asyncPdfJobLimit = createAdaptiveLimiter(() => (
-  Date.now() < asyncPdfReliabilityModeUntil ? 1 : getAsyncPdfChunkConcurrency()
-))
+const asyncSubmitLimit = createAdaptiveLimiter(() => Math.min(MAX_ASYNC_SUBMISSION_CONCURRENCY, getAsyncPdfChunkConcurrency()))
+const asyncPdfJobLimit = createAdaptiveLimiter(getEffectiveAsyncPdfConcurrency)
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -490,22 +493,40 @@ function getAsyncPdfChunkConcurrency(): number {
   return getNumericSetting('ocr_async_pdf_chunk_concurrency', DEFAULT_ASYNC_PDF_CHUNK_CONCURRENCY, MAX_ASYNC_PDF_CHUNK_CONCURRENCY)
 }
 
-function activateAsyncPdfReliabilityMode(): boolean {
-  const wasActive = Date.now() < asyncPdfReliabilityModeUntil
-  asyncPdfReliabilityModeUntil = Math.max(
-    asyncPdfReliabilityModeUntil,
-    Date.now() + ASYNC_PDF_RELIABILITY_MODE_COOLDOWN_MS,
-  )
-  return !wasActive
+function getEffectiveAsyncPdfConcurrency(): number {
+  const now = Date.now()
+  const recovered = Math.floor((now - asyncPdfPressureChangedAt) / ASYNC_PDF_PRESSURE_RECOVERY_MS)
+  if (asyncPdfPressure > 0 && recovered > 0) {
+    asyncPdfPressure = Math.max(0, asyncPdfPressure - recovered)
+    asyncPdfPressureChangedAt += recovered * ASYNC_PDF_PRESSURE_RECOVERY_MS
+  }
+  return Math.max(1, getAsyncPdfChunkConcurrency() - asyncPdfPressure)
+}
+
+function noteAsyncPdfPressure(): void {
+  getEffectiveAsyncPdfConcurrency()
+  const next = Math.min(getAsyncPdfChunkConcurrency() - 1, asyncPdfPressure + 1)
+  if (next > asyncPdfPressure) {
+    asyncPdfPressure = next
+    asyncPdfPressureChangedAt = Date.now()
+  }
+  asyncPdfSuccessfulChunks = 0
+}
+
+function noteAsyncPdfSuccess(): void {
+  if (asyncPdfPressure === 0 || ++asyncPdfSuccessfulChunks < ASYNC_PDF_SUCCESSES_TO_RECOVER) return
+  asyncPdfPressure -= 1
+  asyncPdfSuccessfulChunks = 0
+  asyncPdfPressureChangedAt = Date.now()
+  asyncPdfJobLimit.wake()
 }
 
 async function waitForAsyncPdfSubmitPacing(signal?: AbortSignal): Promise<void> {
-  const intervalMs = Date.now() < asyncPdfReliabilityModeUntil
-    ? ASYNC_PDF_RELIABILITY_SUBMIT_MIN_INTERVAL_MS
-    : ASYNC_PDF_SUBMIT_MIN_INTERVAL_MS
-  const waitMs = Math.max(0, asyncPdfNextSubmitAt - Date.now())
+  const now = Date.now()
+  const next = Math.max(now, asyncPdfNextSubmitAt)
+  asyncPdfNextSubmitAt = next + ASYNC_PDF_SUBMIT_MIN_INTERVAL_MS
+  const waitMs = next - now
   if (waitMs > 0) await sleep(waitMs, signal)
-  asyncPdfNextSubmitAt = Date.now() + intervalMs
 }
 
 function getAsyncOcrModel(): string {
@@ -4028,16 +4049,19 @@ export async function recognizeImage(base64Image: string, options: ImageRecognit
       submission ??= await submitAsyncOcrJob(file, filename, model, signal, { optionalPayload }, excludedTokenIds)
       try {
         const jsonUrl = await waitForAsyncOcrResult(submission.jobId, submission.lease, undefined, signal)
+        submission.releaseJobSlot?.()
         const [page] = await fetchAsyncOcrJsonLines(jsonUrl, signal)
         if (!isJsonRecord(page)) throw new Error('飞桨 OCR 未返回单页识别结果。')
         const result = normalizePageResult(page)
-        void recordPaddleOcrResultUsage(submission.lease, model, 1)
+        await recordPaddleOcrResultUsage(submission.lease, model, 1, submission.jobId)
         return result
       } catch (error) {
         if (isOcrAbortError(error)) throw error
         if (isPaddleOcrTokenFailure(error)) {
           markPaddleOcrTokenFailure(submission.lease, error)
+          if (!isPaddleOcrJobUnavailable(error)) throw error
           excludedTokenIds.add(submission.lease.id)
+          submission.releaseJobSlot?.()
           submission = undefined
           resultAttempts = 0
           continue
@@ -4051,6 +4075,8 @@ export async function recognizeImage(base64Image: string, options: ImageRecognit
   } catch (error) {
     if (deadline?.aborted) throw new Error('单页飞桨 OCR 超过处理时限。请稍后重试，或在设置中调大“单本 OCR 超时”。')
     throw error
+  } finally {
+    submission?.releaseJobSlot?.()
   }
 }
 
@@ -4227,6 +4253,15 @@ interface RecognizePdfAsyncOptions {
   pageRangeChunkSize?: number
   preferSelectedPagePdf?: boolean
   maxWorkers?: number
+  receiptDocumentId?: string
+  freshRun?: boolean
+}
+
+export class PaddleOcrPendingJobError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause })
+    this.name = 'PaddleOcrPendingJobError'
+  }
 }
 
 interface AsyncOcrSubmitOptions {
@@ -4994,86 +5029,99 @@ async function submitAsyncOcrJob(
   let queueBusyStartedAt: number | null = null
   throwIfAborted(signal)
   let maxAttempts = MAX_RETRY_ATTEMPTS
-  let lease = acquirePaddleOcrToken(excludedTokenIds)
 
   while (attempt < maxAttempts) {
     throwIfAborted(signal)
-    const pauseRemaining = asyncPaddleSubmissionPausedUntil - Date.now()
-    if (pauseRemaining > 0) {
-      submitOptions.onProgress?.('retrying_upload', '飞桨队列繁忙，暂缓提交', asyncPaddleSubmissionPausedUntil)
-      await sleep(pauseRemaining, signal)
-      continue
-    }
+    if (queueBusyStartedAt !== null && Date.now() - queueBusyStartedAt >= ASYNC_OCR_QUEUE_BUSY_MAX_WAIT_MS) break
     let releaseJobSlot: (() => void) | undefined
     let accepted = false
     let retryDelayMs = 0
     try {
       if (submitOptions.reservePdfJobSlot) {
-        submitOptions.onProgress?.('waiting_job_slot')
+        const effective = getEffectiveAsyncPdfConcurrency()
+        const slow = effective < getAsyncPdfChunkConcurrency() ? '，识别异常后正在逐步恢复并发' : ''
+        submitOptions.onProgress?.('waiting_job_slot', `等待软件分配 OCR 名额（${asyncPdfJobLimit.activeCount}/${effective} 在途${slow}）`)
         releaseJobSlot = await asyncPdfJobLimit.acquire(signal)
       }
       submitOptions.onProgress?.('waiting_upload_slot')
       const submission = await asyncSubmitLimit.run(async () => {
-        if (Date.now() < asyncPaddleSubmissionPausedUntil) return null
-        await waitForAsyncPdfSubmitPacing(signal)
-        if (Date.now() < asyncPaddleSubmissionPausedUntil) return null
-        const formData = new FormData()
-        formData.append('model', model)
-        if (submitOptions.pageRanges) {
-          formData.append('pageRanges', submitOptions.pageRanges)
-        }
-        if (submitOptions.optionalPayload) {
-          formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))
-        }
-        formData.append('file', file, filename)
+        const reservation = reservePaddleOcrSubmission(excludedTokenIds)
+        if (reservation.kind === 'waiting') return reservation
+        const { lease } = reservation
+        let providerAccepted = false
+        try {
+          await waitForAsyncPdfSubmitPacing(signal)
+          const formData = new FormData()
+          formData.append('model', model)
+          if (submitOptions.pageRanges) formData.append('pageRanges', submitOptions.pageRanges)
+          if (submitOptions.optionalPayload) formData.append('optionalPayload', JSON.stringify(submitOptions.optionalPayload))
+          formData.append('file', file, filename)
 
-        submitOptions.onProgress?.('uploading')
-        const { response, payload } = await fetchWithTimeout(ASYNC_OCR_ENDPOINT, {
-          method: 'POST',
-          headers: getAsyncAuthHeaders(lease.token),
-          body: formData,
-          signal,
-        }, getOcrUploadTimeoutMs(), '飞桨 OCR 提交超时，尚未收到任务编号。', readPaddleOcrResponse)
+          submitOptions.onProgress?.('uploading', `${lease.label} 正在上传并等待飞桨受理`)
+          const { response, payload } = await fetchWithTimeout(ASYNC_OCR_ENDPOINT, {
+            method: 'POST',
+            headers: getAsyncAuthHeaders(lease.token),
+            body: formData,
+            signal,
+          }, getOcrUploadTimeoutMs(), '飞桨 OCR 提交超时，尚未收到任务编号。', readPaddleOcrResponse)
 
-        const apiErrorDetail = getApiErrorMessage(payload, '')
-        const apiErrorCode = getApiErrorCode(payload)
-        if (!response.ok || apiErrorCode !== undefined) {
-          const detail = apiErrorDetail || getApiErrorMessage(payload)
-          const error = new Error(`Async OCR submit failed, status ${response.status}${detail ? `: ${detail}` : ''}`) as Error & { status?: number; code?: number | string }
-          if (!response.ok) error.status = response.status
-          if (apiErrorCode !== undefined) error.code = apiErrorCode
-          if (isAsyncOcrQueueBusyError(error)) {
-            asyncPaddleQueueBusyStreak += 1
-            const pauseMs = Math.min(60_000, 5_000 * 2 ** Math.min(4, asyncPaddleQueueBusyStreak - 1))
-            asyncPaddleSubmissionPausedUntil = Date.now() + pauseMs
+          const apiErrorCode = getApiErrorCode(payload)
+          if (!response.ok || apiErrorCode !== undefined) {
+            const detail = getApiErrorMessage(payload, '')
+            const error = Object.assign(new Error(`Async OCR submit failed, status ${response.status}${detail ? `: ${detail}` : ''}`), {
+              status: response.status, code: apiErrorCode,
+            })
+            if (isAsyncOcrQueueBusyError(error)) {
+              const retryAt = markPaddleOcrQueueBusy(lease)
+              submitOptions.onProgress?.('retrying_upload', `${lease.label} 的飞桨队列繁忙，本次尚未受理`, retryAt)
+              throw error
+            }
+            if (isPaddleOcrTokenFailure(error)) {
+              markPaddleOcrTokenFailure(lease, error)
+              return { kind: 'try_token' as const, detail: getPaddleOcrDispatchFailureMessage(error, lease.label) }
+            }
+            throw error
           }
-          throw error
-        }
 
-        const jobId = readRecordValue(readRecordValue(payload, 'data'), 'jobId')
-          || readRecordValue(readRecordValue(payload, 'result'), 'jobId')
-          || readRecordValue(payload, 'jobId')
-        if (!jobId) {
-          throw new Error('异步 OCR 提交失败：未返回 jobId')
+          const jobId = readRecordValue(readRecordValue(payload, 'data'), 'jobId')
+            || readRecordValue(readRecordValue(payload, 'result'), 'jobId')
+            || readRecordValue(payload, 'jobId')
+          if (typeof jobId !== 'string' || !jobId.trim()) throw new Error('异步 OCR 提交失败：未返回 jobId')
+          reservation.accepted()
+          providerAccepted = true
+          return { kind: 'submitted' as const, jobId: jobId.trim(), lease, releaseToken: reservation.release }
+        } finally {
+          if (!providerAccepted) reservation.release()
         }
-        asyncPaddleQueueBusyStreak = 0
-        asyncPaddleSubmissionPausedUntil = 0
-        return { jobId: String(jobId), lease }
       }, signal)
-      if (!submission) continue
-      accepted = true
-      return { ...submission, releaseJobSlot }
+      if (submission.kind === 'submitted') {
+        accepted = true
+        return {
+          jobId: submission.jobId, lease: submission.lease,
+          releaseJobSlot: () => { submission.releaseToken(); releaseJobSlot?.() },
+        }
+      }
+      if (submission.kind === 'try_token') {
+        submitOptions.onProgress?.('retrying_upload', submission.detail)
+      } else {
+        retryDelayMs = Math.max(50, submission.retryAt - Date.now())
+        if (submission.reason === 'queue_busy') {
+          queueBusyStartedAt ??= Date.now()
+          const refused = lastError && isAsyncOcrQueueBusyError(lastError)
+          if (refused) retryDelayMs += ASYNC_PDF_SUBMIT_MIN_INTERVAL_MS
+          lastError ??= new Error('飞桨队列繁忙，提交尚未受理。')
+          submitOptions.onProgress?.('retrying_upload', refused ? '飞桨队列繁忙，本次尚未受理' : '飞桨队列繁忙，暂缓提交', Date.now() + retryDelayMs)
+        } else if (submission.reason === 'rate_limited') {
+          submitOptions.onProgress?.('retrying_upload', '可用 Token 遇到飞桨请求限流，等待恢复', submission.retryAt)
+        } else {
+          submitOptions.onProgress?.('waiting_upload_slot')
+        }
+      }
     } catch (error) {
       if (isOcrAbortError(error)) throw error
       const failure = error as Error & { status?: number; code?: number | string }
       lastError = failure
       const queueBusy = isAsyncOcrQueueBusyError(failure)
-      if (!queueBusy && isPaddleOcrTokenFailure(failure)) {
-        markPaddleOcrTokenFailure(lease, failure)
-        excludedTokenIds.add(lease.id)
-        lease = acquirePaddleOcrToken(excludedTokenIds)
-        continue
-      }
       attempt += 1
       if (queueBusy) {
         queueBusyStartedAt ??= Date.now()
@@ -5085,12 +5133,10 @@ async function submitAsyncOcrJob(
       if (attempt >= maxAttempts || !isRetryableNetworkFailure(failure)) {
         break
       }
-      retryDelayMs = queueBusy
-        ? Math.max(0, asyncPaddleSubmissionPausedUntil - Date.now()) + ASYNC_PDF_SUBMIT_MIN_INTERVAL_MS
-        : Math.min(20_000, 1_200 * 2 ** (attempt - 1))
-      submitOptions.onProgress?.('retrying_upload', queueBusy
-        ? '飞桨队列繁忙，本次尚未受理'
-        : '上传遇到连接问题，等待重试', Date.now() + retryDelayMs)
+      if (!queueBusy) {
+        retryDelayMs = Math.min(20_000, 1200 * 2 ** (attempt - 1))
+        submitOptions.onProgress?.('retrying_upload', '上传遇到连接问题，等待重试', Date.now() + retryDelayMs)
+      }
     } finally {
       if (!accepted) releaseJobSlot?.()
     }
@@ -5103,7 +5149,7 @@ async function submitAsyncOcrJob(
 async function queryAsyncOcrJob(jobId: string, lease: PaddleOcrTokenLease, signal?: AbortSignal): Promise<AsyncJobStatusPayload> {
   return asyncPollLimit(async () => {
     throwIfAborted(signal)
-    const { response, payload } = await fetchWithTimeout(`${ASYNC_OCR_ENDPOINT}/${jobId}`, {
+    const { response, payload } = await fetchWithTimeout(`${ASYNC_OCR_ENDPOINT}/${encodeURIComponent(jobId)}`, {
       method: 'GET',
       headers: getAsyncAuthHeaders(lease.token),
       signal,
@@ -5122,12 +5168,20 @@ async function queryAsyncOcrJob(jobId: string, lease: PaddleOcrTokenLease, signa
   })
 }
 
+function isPaddleOcrJobUnavailable(error: unknown): boolean {
+  const failure = error as { status?: number; code?: number | string; terminal?: boolean } | undefined
+  return failure?.terminal === true || failure?.status === 404 || [11001, 11002, 11003].includes(Number(failure?.code))
+}
+
 async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, onProgress?: (payload: AsyncJobStatusPayload) => void, signal?: AbortSignal): Promise<string> {
   let allPagesCompletedAt = 0
   let lastProgressAt = Date.now()
   let lastProgressSignature = ''
   let statusQueryFailureStartedAt = 0
   let pollCount = 0
+  let lastObservedPages = 0
+  let lastPageChangeAt = lastProgressAt
+  let msPerPage = 0
   while (true) {
     throwIfAborted(signal)
     pollCount += 1
@@ -5137,8 +5191,9 @@ async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, 
     } catch (error) {
       if (isOcrAbortError(error)) throw error
       const failure = error as Error & { status?: number; code?: number | string }
-      // Rate-limited status requests can retry the job that is already accepted.
-      if (Number(failure.code) !== 12002 && isPaddleOcrTokenFailure(failure)) throw failure
+      // A throttled GET still refers to the accepted job. Only this job's
+      // terminal response can authorize re-submitting its input.
+      if (isPaddleOcrJobUnavailable(failure) || failure.status === 401 || failure.status === 403) throw failure
       if (!isRetryableNetworkFailure(failure)) throw failure
       statusQueryFailureStartedAt = statusQueryFailureStartedAt || Date.now()
       const waitingMs = Date.now() - statusQueryFailureStartedAt
@@ -5164,10 +5219,18 @@ async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, 
     }
 
     statusQueryFailureStartedAt = 0
-    const state = String(statusPayload.status || statusPayload.state || '').toLowerCase()
+    const state = String(statusPayload.state || statusPayload.status || '').toLowerCase()
     const jsonUrl = getJsonUrl(statusPayload)
     const completedPages = getCompletedPages(statusPayload)
     const totalPages = getTotalPages(statusPayload)
+    if (completedPages > lastObservedPages) {
+      if (lastObservedPages > 0) {
+        const observed = (Date.now() - lastPageChangeAt) / (completedPages - lastObservedPages)
+        msPerPage = msPerPage > 0 ? (msPerPage + observed) / 2 : observed
+      }
+      lastObservedPages = completedPages
+      lastPageChangeAt = Date.now()
+    }
     const allPagesCompleted = totalPages > 0 && completedPages >= totalPages
     const progressSignature = [
       state,
@@ -5184,7 +5247,9 @@ async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, 
     if (progressChanged) {
       lastProgressSignature = progressSignature
       lastProgressAt = Date.now()
-    } else if (!isWaitingInProviderQueue && Date.now() - lastProgressAt > (completedPages > 0 ? ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS : ASYNC_JOB_STALLED_TIMEOUT_MS)) {
+    } else if (!isWaitingInProviderQueue && Date.now() - lastProgressAt > (completedPages > 0
+      ? clamp(msPerPage * 3, ASYNC_JOB_STALLED_AFTER_PROGRESS_TIMEOUT_MS, 15 * 60_000)
+      : ASYNC_JOB_STALLED_TIMEOUT_MS)) {
       throw new Error(`${ASYNC_JOB_STALLED_PREFIX} PaddleOCR 异步任务长时间没有进展，已停在 ${completedPages}/${totalPages || '?'} 页。`)
     }
     if (allPagesCompleted && !jsonUrl) {
@@ -5193,6 +5258,11 @@ async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, 
     statusPayload.pollCount = pollCount
     statusPayload.waitingMs = Date.now() - lastProgressAt
     onProgress?.(statusPayload)
+    if (state === 'failed' || state === 'error') {
+      throw Object.assign(new Error(statusPayload.errorMsg || statusPayload.errorMessage || '飞桨返回识别失败，请稍后重试。'), {
+        terminal: true, code: getApiErrorCode(statusPayload),
+      })
+    }
     if (state === 'success' || state === 'completed' || state === 'succeeded' || state === 'done') {
       if (!jsonUrl) {
         throw new Error(`${ASYNC_RESULT_FILE_NOT_READY_PREFIX} 异步 OCR 已完成，但未返回结果地址`)
@@ -5211,13 +5281,6 @@ async function waitForAsyncOcrResult(jobId: string, lease: PaddleOcrTokenLease, 
       }
     } else {
       allPagesCompletedAt = 0
-    }
-
-    if (state === 'failed' || state === 'error') {
-      const error = new Error(statusPayload.errorMsg || statusPayload.errorMessage || 'PaddleOCR 异步任务失败，但接口没有返回失败原因。请稍后重试，或在设置中切换 OCR 模型后再试。') as Error & { code?: number | string }
-      const code = getApiErrorCode(statusPayload)
-      if (code !== undefined) error.code = code
-      throw error
     }
 
     await sleep(getAsyncPollDelayMs({
@@ -5413,28 +5476,34 @@ function getChunkCompletedPages(chunk: PdfChunk, payload: AsyncJobStatusPayload)
   return Math.min(chunk.pageCount, Math.floor(uploadRatio * chunk.pageCount))
 }
 
-async function normalizeAsyncPdfChunkResults(pagePayloads: unknown[], chunk: PdfChunk, signal?: AbortSignal): Promise<Array<OcrResultPayload | null>> {
+async function normalizeAsyncPdfChunkResults(
+  pagePayloads: unknown[], chunk: PdfChunk, totalPages: number, signal?: AbortSignal,
+): Promise<Array<OcrResultPayload | null>> {
+  const uncountedWholePdf = chunk.fallbackWholePdf && chunk.sourcePageIndexes.length === 0
+  // Some Paddle deployments ignore pageRanges and return the entire PDF.
+  const returnedWholePdf = chunk.fullFileUpload && totalPages > 0 && pagePayloads.length === totalPages
+  const resultPageIndexes = returnedWholePdf
+    ? pagePayloads.map((_, index) => index)
+    : chunk.resultPageIndexes || chunk.sourcePageIndexes
+  if (!uncountedWholePdf && pagePayloads.length !== resultPageIndexes.length) {
+    // A compacted partial result could be missing any position. Only persist
+    // individual successes when the response still provides their positions.
+    return chunk.sourcePageIndexes.map(() => null)
+  }
+
   const normalizedPageResults: Array<OcrResultPayload | null> = []
   for (let index = 0; index < pagePayloads.length; index += ASYNC_RESULT_NORMALIZE_CHUNK_SIZE) {
     throwIfAborted(signal)
     const slice = pagePayloads.slice(index, index + ASYNC_RESULT_NORMALIZE_CHUNK_SIZE)
     slice.forEach((payload) => {
-      normalizedPageResults.push(normalizePageResult(payload))
+      normalizedPageResults.push(isJsonRecord(payload) ? normalizePageResult(payload) : null)
     })
     if (index + ASYNC_RESULT_NORMALIZE_CHUNK_SIZE < pagePayloads.length) {
       await yieldToEventLoop()
     }
   }
 
-  if (chunk.fallbackWholePdf && chunk.sourcePageIndexes.length === 0) {
-    return normalizedPageResults
-  }
-  // Some Paddle deployments ignore pageRanges and return the whole uploaded
-  // PDF. Detect that wider result instead of assigning its first pages to the
-  // requested sparse page indexes.
-  const resultPageIndexes = chunk.fullFileUpload && normalizedPageResults.length > chunk.sourcePageIndexes.length
-    ? normalizedPageResults.map((_, index) => index)
-    : chunk.resultPageIndexes || chunk.sourcePageIndexes
+  if (uncountedWholePdf) return normalizedPageResults
   const resultsByPageIndex = new Map<number, OcrResultPayload>()
   resultPageIndexes.forEach((pageIndex, index) => {
     const result = normalizedPageResults[index]
@@ -5449,6 +5518,9 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
   const signal = options?.signal
   const optionalPayload = getAsyncPdfOptionalPayload(options?.ocrOptions, model)
   throwIfAborted(signal)
+  const receiptScope = options?.receiptDocumentId && options.onChunkComplete && options.collectChunkResults === false
+    ? await getPaddlePdfJobScope(options.receiptDocumentId, filePath, model, optionalPayload)
+    : undefined
   let plan = await createPdfChunkPlan(
     filePath,
     options?.targetPageNums,
@@ -5462,6 +5534,23 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
   let retriedWholePdfUploadWithChunks = false
 
   while (true) {
+  const wantedPages = new Set(plan.targetPageIndexes)
+  const resumedChunks: Array<{ receipt: PaddlePdfJobReceipt; wanted: number[] }> = []
+  if (receiptScope && !options?.freshRun && !retriedWholePdfUploadWithChunks) {
+    for (const receipt of listPaddlePdfJobReceipts(receiptScope)) {
+      const wanted = receipt.layout.sourcePageIndexes.filter((pageIndex) => wantedPages.has(pageIndex))
+      if (!wanted.length) continue
+      resumedChunks.push({ receipt, wanted })
+      wanted.forEach((pageIndex) => wantedPages.delete(pageIndex))
+    }
+    if (resumedChunks.length > 0) {
+      plan = {
+        ...plan,
+        targetPageIndexes: [...wantedPages],
+        estimatedTotalChunks: resumedChunks.length + Math.ceil(wantedPages.size / Math.max(1, plan.estimatedPagesPerChunk)),
+      }
+    }
+  }
   const totalPages = plan.totalPages
   const collectChunkResults = options?.collectChunkResults !== false
   const chunkResults: Array<Array<OcrResultPayload | null>> = []
@@ -5484,9 +5573,15 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
     return next
   }
 
-  const getNextChunk = async (): Promise<{ chunk: PdfChunk; chunkIndex: number } | null> => {
+  const getNextChunk = async (): Promise<{ chunk: PdfChunk; chunkIndex: number; resume?: typeof resumedChunks[number] } | null> => {
     const next = chunkCreationQueue.then(async () => {
       throwIfAborted(signal)
+      if (nextChunkIndex < resumedChunks.length) {
+        const chunkIndex = nextChunkIndex++
+        const resume = resumedChunks[chunkIndex]
+        const chunk = { ...resume.receipt.layout, filePath, startPageIndex: resume.wanted[0], pageCount: resume.receipt.layout.sourcePageIndexes.length }
+        return { chunk, chunkIndex, resume }
+      }
       if (nextTargetCursor >= plan.targetPageIndexes.length && !(plan.wholePdfFallback && nextTargetCursor === 0 && plan.directFilePath)) {
         return null
       }
@@ -5531,7 +5626,7 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
     return next
   }
 
-  const processChunk = async (chunk: PdfChunk, chunkIndex: number): Promise<void> => {
+  const processChunk = async (chunk: PdfChunk, chunkIndex: number, resume?: typeof resumedChunks[number]): Promise<void> => {
     completedByChunk[chunkIndex] = 0
 
     const totalChunks = chunk.totalChunks || Math.max(plan.estimatedTotalChunks, chunkIndex + 1)
@@ -5558,8 +5653,30 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
     }
     // Keep the accepted receipt and its slot across status-query retries.
     let pendingSubmission: AsyncOcrJobSubmission | null = null
+    let receipt = resume?.receipt
+    let adjustedPressure = false
+    const reduceConcurrency = (): void => {
+      if (adjustedPressure) return
+      adjustedPressure = true
+      noteAsyncPdfPressure()
+    }
+    const clearReceipt = async (): Promise<void> => {
+      if (!receiptScope || !receipt) return
+      await finishPaddlePdfJob(receiptScope, receipt).catch(() => {
+        console.warn('[OCR] 已保存的飞桨任务记录将在下次维护时清理。')
+      })
+      receipt = undefined
+    }
     try {
       throwIfAborted(signal)
+      if (resume) {
+        const lease = findPaddleOcrReceiptToken(resume.receipt.tokenKey)
+        if (!lease) throw new PaddleOcrPendingJobError('飞桨已受理这些页面。请在设置中启用原来的 Token 后继续查询。')
+        const releasePdfSlot = await asyncPdfJobLimit.acquire(signal)
+        const releaseToken = trackResumedPaddleOcrJob(lease)
+        pendingSubmission = { jobId: resume.receipt.jobId, lease, releaseJobSlot: () => { releaseToken(); releasePdfSlot() } }
+        reportChunkProgress('querying', { errorMessage: `${lease.label} 正在接续已受理的飞桨任务` })
+      }
       let normalizedChunkResults: Array<OcrResultPayload | null> = []
       for (let resultAttempt = 1; resultAttempt <= MAX_ASYNC_OCR_RESULT_ATTEMPTS; resultAttempt += 1) {
         try {
@@ -5572,7 +5689,22 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
                 optionalPayload,
                 onProgress: (stage, errorMessage, retryAt) => reportChunkProgress(stage, { errorMessage, retryAt }),
               }, excludedTokenIds)
-              reportChunkProgress('submitted')
+              if (receiptScope && chunk.sourcePageIndexes.length > 0) {
+                receipt = {
+                  jobId: pendingSubmission.jobId,
+                  tokenKey: paddleOcrTokenKey(pendingSubmission.lease.token),
+                  layout: {
+                    sourcePageIndexes: chunk.sourcePageIndexes,
+                    resultPageIndexes: chunk.resultPageIndexes,
+                    uploadPageCount: chunk.uploadPageCount,
+                    fullFileUpload: chunk.fullFileUpload,
+                  },
+                }
+                await rememberPaddlePdfJob(receiptScope, receipt).catch(() => {
+                  console.warn('[OCR] 飞桨任务记录暂未写入，本轮继续查询已受理的任务。')
+                })
+              }
+              reportChunkProgress('submitted', { errorMessage: `${pendingSubmission.lease.label} 已提交，飞桨已受理` })
             }
             const submission = pendingSubmission
             try {
@@ -5582,15 +5714,12 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
                 reportChunkProgress(getPaddlePdfProviderStage(payload), payload)
               }, signal)
             } catch (error) {
-              if (!isPaddleOcrTokenFailure(error)) throw error
-              markPaddleOcrTokenFailure(submission.lease, error)
-              excludedTokenIds.add(submission.lease.id)
+              if (!isPaddleOcrJobUnavailable(error)) throw error
+              await clearReceipt()
               submission.releaseJobSlot?.()
               pendingSubmission = null
-              completedByChunk[chunkIndex] = 0
-              reportChunkProgress('retrying_upload', {
-                errorMessage: `${submission.lease.label} 额度已用完或 Token 无效，正在切换下一个 Token，只重试第 ${chunkStartPage}-${chunkEndPage} 页。`,
-              })
+              if (isPaddleOcrTokenFailure(error)) markPaddleOcrTokenFailure(submission.lease, error)
+              throw Object.assign(new Error(`${ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX} 飞桨原任务已失效或失败。${(error as Error)?.message || ''}`), { cause: error })
             }
           }
           throwIfAborted(signal)
@@ -5601,13 +5730,15 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
           const pagePayloads = await fetchAsyncOcrJsonLines(jsonUrl, signal)
           if (pendingSubmission) {
             // Count the returned pages even if a later retry needs to fill a gap.
-            void recordPaddleOcrResultUsage(pendingSubmission.lease, model, pagePayloads.filter(isJsonRecord).length)
+            await recordPaddleOcrResultUsage(pendingSubmission.lease, model, pagePayloads.filter(isJsonRecord).length, pendingSubmission.jobId)
           }
-          normalizedChunkResults = await normalizeAsyncPdfChunkResults(pagePayloads, chunk, signal)
+          normalizedChunkResults = await normalizeAsyncPdfChunkResults(pagePayloads, chunk, totalPages, signal)
         } catch (error) {
           const shouldSwitchWholePdfToChunks = !pendingSubmission && chunk.fallbackWholePdf && !plan.requireFullFileUpload
-          if (pendingSubmission && isRecoverableAsyncJobError(error) && resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS) {
-            throw Object.assign(new Error('服务端任务结果持续未就绪，已停止自动重提以避免重复计费；已保存的页面不受影响。请先确认服务端任务状态，再决定是否重新识别。'), { cause: error })
+          if (isOcrAbortError(error)) throw error
+          if (pendingSubmission && (!isRecoverableAsyncJobError(error) || resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS)) {
+            const detail = isPaddleOcrTokenFailure(error) ? '原 Token 暂时无法查询。' : '飞桨结果暂时无法取回。'
+            throw new PaddleOcrPendingJobError(`${detail} ${receiptScope ? '继续 OCR 时会查询原任务。' : '可以稍后重试。'}`, error)
           }
           if (
             !isRecoverableAsyncJobError(error)
@@ -5616,41 +5747,51 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
           ) {
             throw error
           }
-          const switchedToReliabilityMode = activateAsyncPdfReliabilityMode()
+          reduceConcurrency()
           if (!pendingSubmission) completedByChunk[chunkIndex] = 0
           reportChunkProgress(pendingSubmission ? 'querying' : 'retrying_upload', {
             errorMessage: pendingSubmission
               ? `服务端尚未返回完整结果，正在继续查询第 ${chunkStartPage}-${chunkEndPage} 页的原任务，不重复上传（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
-              : switchedToReliabilityMode
-              ? `当前分片与服务端暂时失联，已切换稳健模式并自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
-              : `当前分片与服务端暂时失联，正在自动重新提交第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
+              : `当前分片提交遇到连接问题，正在重试第 ${chunkStartPage}-${chunkEndPage} 页（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
           })
           continue
         }
         const expectedResultCount = chunk.sourcePageIndexes.length || chunk.uploadPageCount || chunk.pageCount
+        const wanted = resume ? new Set(resume.wanted) : undefined
         const missingResultOffsets = Array.from({ length: expectedResultCount }, (_, index) => index)
-          .filter((index) => !normalizedChunkResults[index])
-        if (normalizedChunkResults.length >= expectedResultCount && missingResultOffsets.length === 0) break
+          .filter((index) => !normalizedChunkResults[index] && (!wanted || wanted.has(chunk.sourcePageIndexes[index])))
+        if (missingResultOffsets.length === 0) break
 
         const missingPageNums = missingResultOffsets
           .map((index) => (chunk.sourcePageIndexes[index] ?? (chunk.startPageIndex + index)) + 1)
         const missingSummary = missingPageNums.length > 0
           ? missingPageNums.slice(0, 8).join('、') + (missingPageNums.length > 8 ? '…' : '')
           : `${chunkStartPage}-${chunkEndPage}`
+        if (receiptScope && normalizedChunkResults.some((result, index) => result && (!wanted || wanted.has(chunk.sourcePageIndexes[index])))) break
+        await clearReceipt()
         pendingSubmission = null
-        const switchedToReliabilityMode = activateAsyncPdfReliabilityMode()
+        reduceConcurrency()
+        if (receiptScope) throw new Error(`${ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX} 第 ${missingSummary} 页需要补跑。`)
         if (resultAttempt >= MAX_ASYNC_OCR_RESULT_ATTEMPTS) {
           throw new Error(`${ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX} 第 ${missingSummary} 页未返回完整 OCR 结果，已停止重复提交并转入失败页补跑。`)
         }
         reportChunkProgress('retrying_upload', {
-          errorMessage: switchedToReliabilityMode
-            ? `第 ${missingSummary} 页结果不完整，已临时切换稳健模式并串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`
-            : `第 ${missingSummary} 页结果不完整，正在串行重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
+          errorMessage: `第 ${missingSummary} 页结果不完整，正在重试当前分片（${resultAttempt + 1}/${MAX_ASYNC_OCR_RESULT_ATTEMPTS}）`,
         })
       }
-      const sourcePageIndexes = chunk.sourcePageIndexes.length > 0
+      let sourcePageIndexes = chunk.sourcePageIndexes.length > 0
         ? chunk.sourcePageIndexes
         : normalizedChunkResults.map((_, index) => index)
+      if (resume || receiptScope) {
+        const wanted = resume ? new Set(resume.wanted) : undefined
+        const offsets = sourcePageIndexes.map((pageIndex, index) => ({ pageIndex, index })).filter(({ pageIndex, index }) => (
+          (!wanted || wanted.has(pageIndex)) && normalizedChunkResults[index]
+        ))
+        const missing = offsets.length < (resume?.wanted.length || sourcePageIndexes.length)
+        sourcePageIndexes = offsets.map(({ pageIndex }) => pageIndex)
+        normalizedChunkResults = offsets.map(({ index }) => normalizedChunkResults[index])
+        if (missing) reduceConcurrency()
+      }
       const chunkPageCount = sourcePageIndexes.length
       const callbackTotalPages = totalPages || Math.max(chunk.uploadPageCount || 0, chunkPageCount)
       if (collectChunkResults) {
@@ -5668,6 +5809,12 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
         totalPages: callbackTotalPages,
         results: normalizedChunkResults,
       })
+      await clearReceipt()
+      const expectedSaved = resume?.wanted.length || chunk.sourcePageIndexes.length
+      if (sourcePageIndexes.length < expectedSaved) {
+        throw new Error(`${ASYNC_PDF_INCOMPLETE_CHUNK_PREFIX} 已保存收到的页面，剩余页面需要补跑。`)
+      }
+      noteAsyncPdfSuccess()
       reportChunkProgress('saved')
     } catch (error) {
       if (!isOcrAbortError(error)) reportChunkProgress('failed')
@@ -5684,7 +5831,7 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
       const next = await getNextChunk()
       if (!next) return
       try {
-        await processChunk(next.chunk, next.chunkIndex)
+        await processChunk(next.chunk, next.chunkIndex, next.resume)
       } catch (error) {
         if (isOcrAbortError(error)) throw error
         chunkFailures.push(error)
@@ -5695,10 +5842,14 @@ export async function recognizePdfAsync(filePath: string, onProgress?: (payload:
   let retryPlan: PdfChunkPlan | null = null
   try {
     const workerCount = getAsyncPdfWorkerCount(plan, options?.maxWorkers)
-    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    const workerResults = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()))
+    const aborted = workerResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (aborted) throw aborted.reason
+    const pendingCloudJob = chunkFailures.find((error) => error instanceof PaddleOcrPendingJobError)
+    if (pendingCloudJob) throw pendingCloudJob
     if (chunkFailures.length > 0) throw chunkFailures[0]
   } catch (error) {
-    if (!retriedWholePdfUploadWithChunks && shouldRetryWholePdfUploadWithChunking(error, plan)) {
+    if (!retriedWholePdfUploadWithChunks && resumedChunks.length === 0 && shouldRetryWholePdfUploadWithChunking(error, plan)) {
       retriedWholePdfUploadWithChunks = true
       const stalledWholePdfJob = isAsyncJobStalledError(error)
       onProgress?.({

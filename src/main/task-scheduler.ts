@@ -420,6 +420,83 @@ function recoverExpiredItems(jobId: string, nowMs: number): void {
   })
 }
 
+/** Repair OCR bookkeeping from older builds as well as interrupted workers. */
+export async function recoverExpiredOcrTaskLeases(options: {
+  isLive: (docId: string, jobId: string, legacyItemId: string | null) => boolean
+  nowMs?: number
+}): Promise<number> {
+  const nowMs = nowValue(options.nowMs)
+  let recovered = 0
+  await transactionAsync(() => {
+    const rows = queryAll<{
+      id: string; job_id: string; active_attempt_id: string | null; doc_id: string | null
+      legacy_id: string | null; legacy_status: string | null; legacy_error: string | null; kind: string; document_id: string | null
+      doc_status: string | null; import_status: string | null; job_status: string
+    }>(
+      `SELECT ti.id, ti.job_id, ti.active_attempt_id, ti.domain_ref AS doc_id,
+              b.id AS legacy_id, b.status AS legacy_status, b.error_message AS legacy_error,
+       d.id AS document_id, d.ocr_status AS doc_status, d.import_status, j.kind, j.status AS job_status
+       FROM task_items ti INDEXED BY idx_task_items_lease
+       JOIN task_jobs j ON j.id = ti.job_id
+       LEFT JOIN documents d ON d.id = ti.domain_ref
+       LEFT JOIN batch_queue b ON b.id = CASE WHEN j.kind = 'ocr.batch' AND json_valid(ti.input_json) THEN json_extract(ti.input_json, '$.legacyQueueItemId') END
+       WHERE ti.status = 'running' AND ti.lease_expires_at < ?
+         AND j.kind IN ('ocr.batch', 'ocr.import-auto')
+       ORDER BY ti.lease_expires_at LIMIT 64`,
+      [nowMs - 60_000],
+    )
+    const jobs = new Set<string>()
+    for (const row of rows) {
+      if (options.isLive(row.doc_id || '', row.job_id, row.legacy_id)) continue
+      const canceled = !row.document_id || row.import_status === 'deleting' || row.job_status === 'canceled'
+        || (row.kind === 'ocr.batch' && !row.legacy_id)
+        || (row.legacy_status === 'failed' && /取消/.test(row.legacy_error || ''))
+      const status = canceled ? 'canceled' : row.doc_status === 'completed' || row.legacy_status === 'completed' ? 'completed'
+        : row.legacy_status === 'failed' ? 'error' : 'queued'
+      const error = status === 'queued' || status === 'error'
+        ? JSON.stringify(validateErrorEnvelope({
+            code: 'task_lease_expired', message: status === 'error' ? row.legacy_error || 'OCR 处理失败。' : '中断的 OCR 任务可继续。',
+            recoverable: true, recoveryAction: 'retry_task',
+          }))
+        : null
+      if (row.active_attempt_id) {
+        run("UPDATE task_attempts SET status = ?, error_json = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+          [status === 'queued' ? 'error' : status, error, nowMs, row.active_attempt_id])
+      }
+      run(
+        `UPDATE task_items SET status = ?, phase = ?, active_attempt_id = NULL, lease_owner = NULL, lease_token = NULL,
+         leased_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL, completion_kind = ?,
+         error_json = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
+        [status, status, status === 'completed' ? 'full' : null, status === 'queued' ? null : error, status === 'queued' ? null : nowMs, nowMs, row.id],
+      )
+      if (row.legacy_id && row.legacy_status === 'processing') {
+        run('UPDATE batch_queue SET status = ?, progress = ?, started_at = NULL, completed_at = ? WHERE id = ?',
+          [status === 'queued' ? 'pending' : status === 'completed' ? 'completed' : 'failed', status === 'completed' ? 100 : 0,
+            status === 'queued' ? null : new Date(nowMs).toISOString(), row.legacy_id])
+      }
+      if (status === 'queued' && row.doc_id) {
+        run(`UPDATE documents SET ocr_status = 'pending', import_status = 'stored', error_message = 'OCR 已暂停，可继续识别', updated_at = ?
+             WHERE id = ? AND ocr_status = 'processing'`, [new Date(nowMs).toISOString(), row.doc_id])
+      }
+      addEvent({ jobId: row.job_id, itemId: row.id, attemptId: row.active_attempt_id, eventType: 'lease_expired', status, nowMs })
+      jobs.add(row.job_id)
+      recovered += 1
+    }
+    for (const jobId of jobs) refreshJobCounts(jobId, nowMs, true)
+    // An older clean shutdown wrote the cancellation label to runnable rows.
+    // Explicit user cancellation marks its queue item failed/canceled.
+    run(`UPDATE documents SET error_message = '应用退出时 OCR 已暂停，可继续识别'
+         WHERE ocr_status = 'pending' AND error_message = 'OCR 已取消' AND id IN (
+           SELECT doc_id FROM batch_queue WHERE status IN ('pending', 'processing')
+           UNION
+           SELECT ti.domain_ref FROM task_items ti JOIN task_jobs j ON j.id = ti.job_id
+           WHERE j.kind = 'ocr.import-auto' AND j.status IN ('queued', 'running') AND ti.status = 'queued'
+         )`)
+  }, { maxWaitMs: 1500, activity: false })
+  if (recovered > 0) scheduleDatabaseSave()
+  return recovered
+}
+
 export function claimTaskItems(input: {
   jobId: string
   workerId: string

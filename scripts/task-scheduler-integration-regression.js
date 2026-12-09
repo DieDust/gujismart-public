@@ -32,7 +32,8 @@ fs.writeFileSync(entryPath, `
   const scheduler = require(${JSON.stringify(path.join(root, 'src', 'main', 'task-scheduler.ts'))})
   const batchCompatibility = require(${JSON.stringify(path.join(root, 'src', 'main', 'task-batch-compat.ts'))})
   const importCompatibility = require(${JSON.stringify(path.join(root, 'src', 'main', 'task-import-compat.ts'))})
-  module.exports = { database, scheduler, batchCompatibility, importCompatibility }
+  const paddleJobs = require(${JSON.stringify(path.join(root, 'src', 'main', 'paddle-ocr-pdf-jobs.ts'))})
+  module.exports = { database, scheduler, batchCompatibility, importCompatibility, paddleJobs }
 `)
 
 function expectCode(fn, code) {
@@ -355,11 +356,38 @@ async function run() {
     assert.strictEqual(importCompatibility.cancelLegacyImportQueueTasks([77], { nowMs: 5_010 }), 1)
     assert.strictEqual(scheduler.getTaskJob(importTask.id).status, 'canceled')
 
+    const zombieTime = Date.now() - 180_000
+    const zombieBatch = batchCompatibility.createLegacyBatchTask(['compat-doc-1', 'compat-doc-2'], 2, { nowMs: zombieTime })
+    const [zombie, finished] = zombieBatch.items
+    const zombieClaim = batchCompatibility.startLegacyBatchItem(zombie.legacyItemId, 'documents-batch-ocr:expired', { leaseMs: 1000, nowMs: zombieTime })
+    const finishedClaim = batchCompatibility.startLegacyBatchItem(finished.legacyItemId, 'batch-processor:expired', { leaseMs: 1000, nowMs: zombieTime })
+    batchCompatibility.forgetLegacyBatchClaim(zombie.legacyItemId, zombieClaim.leaseToken)
+    batchCompatibility.forgetLegacyBatchClaim(finished.legacyItemId, finishedClaim.leaseToken)
+    database.run("UPDATE documents SET ocr_status = 'processing', import_status = 'processing' WHERE id = 'compat-doc-1'")
+    database.run("UPDATE documents SET ocr_status = 'completed', import_status = 'stored' WHERE id = 'compat-doc-2'")
+    await scheduler.recoverExpiredOcrTaskLeases({ isLive: (_docId, _jobId, legacyId) => legacyId === zombie.legacyItemId })
+    assert.strictEqual(scheduler.getTaskItem(zombie.taskItemId).status, 'running')
+    assert.strictEqual(scheduler.getTaskItem(finished.taskItemId).status, 'completed')
+    await scheduler.recoverExpiredOcrTaskLeases({ isLive: () => false })
+    assert.strictEqual(scheduler.getTaskItem(zombie.taskItemId).status, 'queued')
+    assert.strictEqual(database.queryOne('SELECT status FROM task_attempts WHERE id = ?', [zombieClaim.attemptId]).status, 'error')
+    assert.strictEqual(database.queryOne('SELECT status FROM batch_queue WHERE id = ?', [zombie.legacyItemId]).status, 'pending')
+    assert.strictEqual(database.queryOne("SELECT ocr_status FROM documents WHERE id = 'compat-doc-1'").ocr_status, 'pending')
+
+    const pdfJobScope = await modules.paddleJobs.getPaddlePdfJobScope('compat-doc-1', entryPath, 'PaddleOCR-VL-1.8', {})
+    const pdfJobReceipt = { tokenKey: 'a'.repeat(64), jobId: 'provider-fixture', layout: { sourcePageIndexes: [0, 2] } }
+    await modules.paddleJobs.rememberPaddlePdfJob(pdfJobScope, pdfJobReceipt)
+
     database.closeDatabase()
     database = null
     await modules.database.initDatabase()
     assert.strictEqual(modules.database.queryOne("SELECT COUNT(*) AS count FROM task_jobs WHERE idempotency_key = 'legacy:batch_queue:legacy-batch'").count, 1)
     assert.strictEqual(modules.database.queryOne("SELECT COUNT(*) AS count FROM batch_queue WHERE batch_id = 'legacy-batch'").count, 2)
+    assert.deepStrictEqual(modules.paddleJobs.listPaddlePdfJobReceipts(pdfJobScope), [pdfJobReceipt])
+    assert.deepStrictEqual(modules.paddleJobs.listPaddlePdfJobReceipts({ ...pdfJobScope, inputKey: 'some-other-input' }), [])
+    assert.strictEqual(modules.paddleJobs.hasPendingPaddlePdfJob(pdfJobScope.docId), true)
+    await modules.paddleJobs.finishPaddlePdfJob(pdfJobScope, pdfJobReceipt)
+    assert.strictEqual(modules.paddleJobs.hasPendingPaddlePdfJob(pdfJobScope.docId), false)
     modules.database.closeDatabase()
     database = null
 

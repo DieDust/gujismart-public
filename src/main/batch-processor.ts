@@ -797,6 +797,7 @@ class BatchProcessor {
             pageRangeChunkSize,
             targetPageNums,
             collectChunkResults: false,
+            receiptDocumentId: docId,
             onChunkComplete: async (chunk) => {
               if (controller.signal.aborted) throw new OcrAbortError()
               pages = await this.ensurePageRecordsIfNeeded(docId, pages, Math.max(pages.length, chunk.totalPages))

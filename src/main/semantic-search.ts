@@ -475,6 +475,7 @@ export function getDocumentSearchSessionCacheDiagnostics(): {
 const queuedReindexDocIds = new Set<string>()
 const currentlyReindexingDocIds = new Set<string>()
 const failedDirtyReindexDocIds = new Set<string>()
+const pausedFullReindexDocIds = new Set<string>()
 let reindexTimer: NodeJS.Timeout | null = null
 let reindexWorkerRunning = false
 let searchIndexShuttingDown = false
@@ -1302,6 +1303,7 @@ export function pauseBackgroundSearchReindex(): void {
 export function resumeBackgroundSearchReindex(options: { delayMs?: number; reason?: SearchIndexReindexReason } = {}): void {
   backgroundReindexPauseDepth = Math.max(0, backgroundReindexPauseDepth - 1)
   if (backgroundReindexPauseDepth > 0) return
+  pausedFullReindexDocIds.clear()
   scheduleBackgroundReindex([], {
     delayMs: options.delayMs ?? BACKGROUND_REINDEX_DRAIN_PAUSE_MS,
     reason: options.reason ?? 'ocr-batch-deferred',
@@ -1763,7 +1765,7 @@ async function reindexDocumentInBackground(docId: string, totalCount: number, co
 }
 
 async function reindexDocumentThroughWorker(docId: string, totalCount: number, completedCount: number, incremental: boolean): Promise<SearchReindexDocumentResult> {
-  queuedReindexDocIds.delete(docId)
+  if (!incremental) queuedReindexDocIds.delete(docId)
   const doc = queryOne<Pick<SearchDocumentRow, 'id' | 'import_status'>>('SELECT id, import_status FROM documents WHERE id = ?', [docId])
   if (!doc) return { docId, status: 'missing', segmentCount: 0, error: '文献不存在' }
   if (isDeletingImportStatus(doc.import_status)) {
@@ -1786,6 +1788,7 @@ async function reindexDocumentThroughWorker(docId: string, totalCount: number, c
         totalCount,
         completedCount,
         incremental,
+        allowFullReindex: !isBackgroundReindexPaused(),
       },
       (progress) => {
         emitSearchIndexTaskStatus(progress)
@@ -1809,8 +1812,8 @@ function hasDirtySearchPages(docId: string): boolean {
   return !!queryOne('SELECT 1 FROM search_index_dirty_pages WHERE doc_id = ? LIMIT 1', [docId])
 }
 
-function getNextDirtySearchDocId(): string | undefined {
-  const excluded = [...failedDirtyReindexDocIds]
+function getNextDirtySearchDocId(paused: boolean): string | undefined {
+  const excluded = [...new Set([...failedDirtyReindexDocIds, ...(paused ? pausedFullReindexDocIds : [])])]
   return queryOne<{ doc_id: string }>(
     `SELECT q.doc_id FROM search_index_dirty_pages q JOIN documents d ON d.id = q.doc_id
      WHERE ${activeDocumentCondition('d')}
@@ -1821,9 +1824,11 @@ function getNextDirtySearchDocId(): string | undefined {
 }
 
 function nextSearchIndexJob(): { docId: string; incremental: boolean } | null {
-  const dirtyDocId = getNextDirtySearchDocId()
-  if (dirtyDocId) return { docId: dirtyDocId, incremental: !queuedReindexDocIds.has(dirtyDocId) }
-  if (isBackgroundReindexPaused()) return null
+  const paused = isBackgroundReindexPaused()
+  if (paused && !isSearchIndexWorkerAvailable()) return null
+  const dirtyDocId = getNextDirtySearchDocId(paused)
+  if (dirtyDocId) return { docId: dirtyDocId, incremental: paused || !queuedReindexDocIds.has(dirtyDocId) }
+  if (paused) return null
   const docId = queuedReindexDocIds.values().next().value
   return docId ? { docId, incremental: false } : null
 }
@@ -1871,6 +1876,12 @@ async function drainReindexQueue(): Promise<void> {
       const result = await reindexDocumentThroughWorker(docId, totalCount, reindexDrainCompletedCount, incremental)
       if (searchIndexShuttingDown) break
       processedThisDrain += 1
+      if (result.status === 'deferred') {
+        if (isBackgroundReindexPaused()) pausedFullReindexDocIds.add(docId)
+        queuedReindexDocIds.add(docId)
+        job = nextSearchIndexJob()
+        continue
+      }
       if (result.status === 'error') {
         failedDirtyReindexDocIds.add(docId)
         reindexDrainErrorCount += 1

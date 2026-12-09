@@ -57,7 +57,7 @@ export function getPaddlePdfProviderStage(payload: {
 }): PaddlePdfStage {
   if (payload.retryingStatusQuery) return 'querying'
   if (payload.awaitingResultFile) return 'waiting_result'
-  const state = String(payload.status || payload.state || '').toLowerCase()
+  const state = String(payload.state || payload.status || '').toLowerCase()
   if (state === 'pending' || state === 'queued' || state === 'waiting') return 'queued'
   return 'recognizing'
 }
@@ -85,7 +85,7 @@ export function createPaddlePdfProgress(targetPageCount: number) {
       chunks.set(payload.chunkIndex, {
         stage: payload.pdfStage,
         since: previous?.stage === payload.pdfStage ? previous.since : now,
-        detail: payload.pdfStage === 'retrying_upload' || payload.pdfStage === 'querying' ? payload.errorMessage : undefined,
+        detail: payload.errorMessage,
         retryAt: payload.retryAt,
       })
     },
