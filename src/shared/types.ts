@@ -2225,6 +2225,11 @@ export interface FolderCreatePayload {
 
 export type FolderUpdatePayload = Partial<Pick<Folder, 'name' | 'parent_id' | 'icon' | 'color' | 'sort_order'>>
 
+export type FolderBatchPayload = {
+  projectId: string
+  ids: string[]
+} & ({ action: 'delete' } | { action: 'move'; parentId: string | null })
+
 export interface FolderMovePayload {
   id: string
   parent_id?: string | null

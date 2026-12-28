@@ -111,6 +111,7 @@ import type {
   FolderCreatePayload,
   FolderDocumentMovePayload,
   FolderImportFile,
+  FolderBatchPayload,
   FolderMovePayload,
   FolderOverviewResult,
   FolderUpdatePayload,
@@ -664,6 +665,7 @@ const api = {
     ipcRenderer.invoke('folders:resolveImportPlacements', selectionId, grantIds, options),
   updateFolder: (id: string, data: FolderUpdatePayload): Promise<boolean> =>
     ipcRenderer.invoke('folders:update', id, data),
+  batchFolders: (data: FolderBatchPayload): Promise<number> => ipcRenderer.invoke('folders:batch', data),
   moveFolder: (data: FolderMovePayload): Promise<Folder[]> =>
     ipcRenderer.invoke('folders:move', data),
   moveDocumentsToFolder: (data: FolderDocumentMovePayload): Promise<BulkAssociationResult> =>

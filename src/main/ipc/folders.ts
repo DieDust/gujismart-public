@@ -13,6 +13,7 @@ import type {
   FolderCreatePayload,
   FolderDocumentMovePayload,
   FolderImportFile,
+  FolderBatchPayload,
   FolderMovePayload,
   FolderOverviewDocument,
   FolderOverviewResult,
@@ -888,6 +889,62 @@ export function registerFolderIpc(): void {
     saveDatabase()
     markFolderRelationsChanged()
     return true
+  })
+
+  ipcMain.handle('folders:batch', async (_event, data: FolderBatchPayload): Promise<number> => {
+    if (!data || !Array.isArray(data.ids) || !data.ids.length ||
+        data.ids.some((id) => typeof id !== 'string' || !id.trim()) ||
+        !['move', 'delete'].includes(data.action)) throw new Error('请选择文件夹')
+    const projectId = captureActiveLibraryProjectId()
+    const ids = new Set(data.ids)
+    const selected = JSON.stringify([...ids])
+    await transactionAsync(() => {
+      if (projectId !== data.projectId || getActiveLibraryProjectId() !== projectId) {
+        throw new Error('文献项目已切换，请重新选择文件夹')
+      }
+      const rows = queryAll<Pick<Folder, 'id' | 'name' | 'parent_id' | 'sort_order'>>(
+        'SELECT id, name, parent_id, sort_order FROM folders WHERE library_project_id=?', [projectId])
+      const map = new Map(rows.map((row) => [row.id, row]))
+      for (const id of ids) if (!map.has(id)) throw new Error('文件夹已变化，请刷新后重试')
+      const now = new Date().toISOString()
+      if (data.action === 'delete') {
+        run('DELETE FROM document_folders WHERE folder_id IN (SELECT value FROM json_each(?))', [selected])
+        run(`UPDATE folders SET parent_id=NULL, updated_at=? WHERE library_project_id=?
+             AND parent_id IN (SELECT value FROM json_each(?))`, [now, projectId, selected])
+        run('DELETE FROM folders WHERE library_project_id=? AND id IN (SELECT value FROM json_each(?))', [projectId, selected])
+        return
+      }
+      const target = data.parentId
+      if (target !== null && !map.has(target)) throw new Error('目标文件夹不存在')
+      const visited = new Set<string>()
+      for (let id = target; id; id = map.get(id)?.parent_id || null) {
+        if (visited.has(id) || ids.has(id)) throw new Error('不能移到自身或下级文件夹')
+        visited.add(id)
+      }
+      const siblings = rows.filter((row) => row.parent_id === target)
+      const names = new Set(siblings.map((row) => row.name))
+      let position = siblings.reduce((n, row) => Math.max(n, row.sort_order || 0), 0)
+      // Move a selected subtree as one unit. Do not flatten selected descendants.
+      for (const id of ids) {
+        const row = map.get(id)!
+        if (row.parent_id === target) continue
+        const ancestors = new Set<string>()
+        let parent = row.parent_id
+        while (parent && !ids.has(parent)) {
+          if (ancestors.has(parent)) throw new Error('检测到循环的文件夹关系')
+          ancestors.add(parent)
+          parent = map.get(parent)?.parent_id || null
+        }
+        if (parent) continue
+        if (names.has(row.name)) throw new Error(`目标中有同名文件夹“${row.name}”，本次未移动`)
+        names.add(row.name)
+        run('UPDATE folders SET parent_id=?, sort_order=?, updated_at=? WHERE id=? AND library_project_id=?',
+          [target, ++position, now, id, projectId])
+      }
+    }, { maxWaitMs: 60_000, activity: { category: 'foreground-write', label: '批量整理文件夹', detail: '正在更新文件夹关系' } })
+    scheduleDatabaseSave()
+    markFolderRelationsChanged([projectId])
+    return ids.size
   })
 
   ipcMain.handle('folders:move', async (_event, data: FolderMovePayload): Promise<Folder[]> => {

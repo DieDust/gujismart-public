@@ -10,7 +10,7 @@ import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
 
 const FIELD_OPTIONS = [
   { label: '文献标题', value: 'title' },
-  { label: '磁盘文件名', value: 'fileName' },
+  { label: '归档名称', value: 'fileName' },
   { label: '文件夹', value: 'folder' },
   { label: '标签', value: 'tags' },
 ]
@@ -254,7 +254,7 @@ export default function LibraryOrganizerModal({ selectedIds, folderId, folderNam
                     <Typography.Text type="secondary">修改标题会同步到收录同一篇文献的其他项目。</Typography.Text>
                   ) : null}
                   {settings.fields.includes('fileName') ? (
-                    <Typography.Text type="secondary">磁盘文件名用于本项目同步到「文献目录」的文件。</Typography.Text>
+                    <Typography.Text type="secondary">只保存项目中的归档名称，原件不会被复制或改名。</Typography.Text>
                   ) : null}
                 </Space>
                 {settings.fields.includes('folder') ? (

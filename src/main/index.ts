@@ -15,7 +15,6 @@ import { shutdownSearchIndexWorkers } from './search-index-worker-client'
 import { stopBackgroundSearchIndex, wakePendingSearchIndex } from './semantic-search'
 import { shutdownSearchExportQueryWorkers } from './search-export-query-worker-client'
 import { shutdownDatabaseDiagnosticsWorkers } from './database-diagnostics-worker-client'
-import { startLibraryFileSync, stopLibraryFileSync } from './library-file-sync'
 import { ensureDisabledMetadataTagBindingsCleared, ensureEnabledMetadataTagBindingsRebuilt } from './metadata-tags'
 import { shutdownStartupRecovery } from './startup-recovery'
 import {
@@ -410,7 +409,6 @@ async function shutdownApplicationRuntime(): Promise<void> {
   if (runtimeShutdownPromise) return runtimeShutdownPromise
   runtimeShutdownStarted = true
   runtimeShutdownPromise = (async () => {
-    await stopLibraryFileSync()
     if (fileCapabilitySweepTimer) {
       clearInterval(fileCapabilitySweepTimer)
       fileCapabilitySweepTimer = null
@@ -580,7 +578,6 @@ if (mcpLaunch.isMcp) {
       withStartupPhaseSync('createWindow', () => {
         createWindow()
       })
-      startLibraryFileSync()
       wakePendingSearchIndex(2_000)
       logStartupTimingSummary('after-createWindow')
       // Delay allow-list preload further: reading every document file_path from SQLite

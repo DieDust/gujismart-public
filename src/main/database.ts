@@ -123,10 +123,12 @@ function checkpointDatabase(options?: { retryBusy?: boolean; mode?: 'PASSIVE' | 
 }
 
 
-function copyDirRecursive(src: string, dest: string): void {
+function copyDirRecursive(src: string, dest: string, libraryRoot = false): void {
   if (!existsSync(dest)) mkdirSync(dest, { recursive: true })
   const entries = readdirSync(src, { withFileTypes: true })
   for (const entry of entries) {
+    // Exclude only the root mirror. Never skip similarly named folders within storage.
+    if (libraryRoot && (entry.name === '文献目录' || entry.name.toLowerCase() === '.library-file-sync')) continue
     const srcPath = join(src, entry.name)
     const destPath = join(dest, entry.name)
     if (entry.isDirectory()) {
@@ -233,7 +235,7 @@ function migrateLegacyDataIfNeeded(targetDir: string): void {
   if (!sourceDir) return
 
   try {
-    copyDirRecursive(sourceDir, targetDir)
+    copyDirRecursive(sourceDir, targetDir, true)
     writeFileSync(
       join(targetDir, '.migrated-from-legacy-data'),
       `Migrated from ${sourceDir} at ${new Date().toISOString()}\n`,

@@ -68,7 +68,8 @@ import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
 import { sameStringArray, useDragMultiSelect } from '../utils/dragMultiSelect'
 import { toggleSelectionId } from '../utils/interactionKernel'
 import { buildOcrActivitySummary } from '../utils/ocrActivitySummary'
-import { buildFolderTree, collectFolderDescendantIds, flattenVisibleFolders, isFolderDescendant, type FolderTreeNode } from '../utils/folders'
+import { useFolderExpansion, useFolderBatch } from '../components/FolderTreeTools'
+import { buildFolderTree, collectFolderDescendantIds, isFolderDescendant, type FolderTreeNode } from '../utils/folders'
 import { buildDocumentFolderMenuItems } from '../utils/documentFolderMenu'
 import { getErrorMessage } from '@shared/errors'
 import { getImportItemLabel, getPendingImportDisplayLabels, matchReauthorizedItems, matchReauthorizedSources, transitionAuthorizationJobs } from '../utils/importQueueReauthorization'
@@ -3499,7 +3500,6 @@ export default function LibraryView({
   const [taggingChecked, setTaggingChecked] = useState<string[]>([])
   const [newFolderName, setNewFolderName] = useState('')
   const [newTagName, setNewTagName] = useState('')
-  const [folderCollapsedIds, setFolderCollapsedIds] = useState<string[]>([])
   const [folderEditorOpen, setFolderEditorOpen] = useState(false)
   const [editingFolder, setEditingFolder] = useState<FolderItem | null>(null)
   const [folderEditorName, setFolderEditorName] = useState('')
@@ -5020,7 +5020,19 @@ export default function LibraryView({
   const visibleBatchTagOptions = useMemo(() => filterTagsByKeyword(sortedSidebarTags, batchNewTagName), [batchNewTagName, sortedSidebarTags])
   const folderItems = folders
   const folderTree = useMemo(() => buildFolderTree(folderItems), [folderItems])
-  const visibleFolders = useMemo(() => flattenVisibleFolders(folderTree, folderCollapsedIds), [folderCollapsedIds, folderTree])
+  const treeState = useFolderExpansion(folderTree, getFilterScopeFolderId(filter))
+  const visibleFolders = treeState.visible
+  const batch = useFolderBatch(treeState, async (change) => {
+    const current = getFilterScopeFolderId(filter)
+    const reset = change.action === 'delete' && current && change.ids.includes(current)
+    const next: LibraryFilter = reset ? { type: 'all' } : filter
+    if (reset) setFilter(next)
+    await loadBaseData()
+    await loadDocuments(next, { silent: true })
+    window.dispatchEvent(new CustomEvent(LIBRARY_RELATIONS_CHANGED_EVENT, {
+      detail: { source: 'library-folder-counts-refreshed' },
+    }))
+  })
   const topRiskDocuments = useMemo(() => (healthReport?.rows || []).filter((row) => row.risk_score > 0).slice(0, 5), [healthReport])
   const activeBookTranslations = useMemo(
     () => Object.values(bookTranslationProgressByDoc)
@@ -5101,7 +5113,7 @@ export default function LibraryView({
       } else {
         await window.api.createFolder({ name, parent_id: folderEditorParentId || undefined })
         if (folderEditorParentId) {
-          setFolderCollapsedIds((current) => current.filter((id) => id !== folderEditorParentId))
+          treeState.setOpen([folderEditorParentId], true)
         }
         message.success('已创建文件夹')
       }
@@ -5126,7 +5138,7 @@ export default function LibraryView({
       onOk: async () => {
         try {
           await window.api.deleteFolder(folder.id)
-          setFolderCollapsedIds((current) => current.filter((id) => id !== folder.id))
+          treeState.setOpen([folder.id], false)
           if (filter.type === 'folder' && filter.value === folder.id) {
             setFilter({ type: 'all' })
             await loadDocuments({ type: 'all' }, { silent: true })
@@ -5145,6 +5157,7 @@ export default function LibraryView({
 
   const buildLibraryFolderMenuItems = (folder: FolderItem): MenuProps['items'] => [
     { key: 'open', label: '打开文件夹', icon: <FolderOpenOutlined /> },
+    { key: 'disk', label: '打开原件所在目录', icon: <FolderOpenOutlined /> },
     { type: 'divider' },
     { key: 'create_child', label: '新建子文件夹', icon: <FolderAddOutlined /> },
     { key: 'rename', label: '重命名', icon: <EditOutlined /> },
@@ -5154,17 +5167,15 @@ export default function LibraryView({
 
   const handleLibraryFolderMenuClick = (folder: FolderItem, key: string) => {
     if (key === 'open') void toggleLibraryFilter({ type: 'folder', value: folder.id })
+    if (key === 'disk') void window.api.openLibraryDiskFolder(folder.id)
+      .catch((error: unknown) => message.error(getErrorMessage(error, '无法打开原件所在目录')))
     if (key === 'create_child') openCreateChildFolder(folder.id)
     if (key === 'rename') openRenameFolder(folder)
     if (key === 'delete') void handleDeleteFolder(folder)
   }
 
   const toggleFolderCollapsed = (folderId: string) => {
-    setFolderCollapsedIds((current) => (
-      current.includes(folderId)
-        ? current.filter((id) => id !== folderId)
-        : [...current, folderId]
-    ))
+    treeState.setOpen([folderId], !treeState.expanded.has(folderId))
   }
 
   const handleCreateTag = async () => {
@@ -8413,12 +8424,14 @@ export default function LibraryView({
                   <span style={{ color: 'var(--gs-text-secondary)', fontSize: 12, fontWeight: 600 }}>文件夹</span>
                   <DownOutlined style={{ fontSize: 12, transform: collapsedSections.folder ? 'rotate(-90deg)' : 'rotate(0deg)', transition: 'transform 0.2s ease' }} />
                 </div>
+                {!collapsedSections.folder && folders.length > 0 && batch.actions}
                 <Tooltip title="新建文件夹">
                   <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => void handleCreateFolder()} />
                 </Tooltip>
               </div>
               {!collapsedSections.folder ? (
                 <>
+                  {batch.tools}
                   <Input
                     size="small"
                     placeholder="新建文件夹"
@@ -8524,7 +8537,7 @@ export default function LibraryView({
                         </div>
                         {visibleFolders.map((item) => {
                           const active = getFilterScopeFolderId(filter) === item.id
-                          const collapsed = folderCollapsedIds.includes(item.id)
+                          const collapsed = !treeState.expanded.has(item.id)
                           const hasChildren = item.children.length > 0
                           const dropActive = folderDropTarget?.id === item.id
                           const dropPosition = dropActive ? folderDropTarget.position : null
@@ -8540,11 +8553,16 @@ export default function LibraryView({
                               <div
                                 role="button"
                                 tabIndex={0}
-                                draggable
+                                draggable={!batch.mode}
+                                data-library-folder={item.id}
                                 onDragStart={(event) => handleFolderDragStart(event, item.id)}
                                 onDragEnd={() => setFolderDropTarget(null)}
-                                onClick={() => void toggleLibraryFilter({ type: 'folder', value: item.id })}
-                                onDoubleClick={() => openRenameFolder(item)}
+                                onClick={(event) => {
+                                  if (batch.mode || event.ctrlKey || event.metaKey || event.shiftKey) {
+                                    batch.toggle(item.id, event.shiftKey)
+                                  } else void toggleLibraryFilter({ type: 'folder', value: item.id })
+                                }}
+                                onDoubleClick={() => { if (!batch.mode) openRenameFolder(item) }}
                                 onDragEnter={(event) => {
                                   if (!isFolderDropDrag(event)) return
                                   event.preventDefault()
@@ -8567,7 +8585,11 @@ export default function LibraryView({
                                 }}
                                 onDrop={(event) => void handleFolderDrop(event, item.id)}
                                 onKeyDown={(event) => {
-                                  if (event.key === 'Enter') void toggleLibraryFilter({ type: 'folder', value: item.id })
+                                  if (event.target !== event.currentTarget) return
+                                  if (batch.mode && (event.key === ' ' || event.key === 'Enter')) {
+                                    event.preventDefault()
+                                    batch.toggle(item.id, event.shiftKey)
+                                  } else if (event.key === 'Enter') void toggleLibraryFilter({ type: 'folder', value: item.id })
                                 }}
                                 style={{
                                   display: 'flex',
@@ -8591,7 +8613,18 @@ export default function LibraryView({
                                   outline: 'none'
                                 }}
                               >
+                                {batch.mode && (
+                                  <Checkbox
+                                    aria-label={`选择文件夹 ${item.name}`}
+                                    checked={batch.selected.has(item.id)}
+                                    disabled={batch.busy}
+                                    onClick={(event) => event.stopPropagation()}
+                                    onChange={(event) => batch.toggle(item.id, 'shiftKey' in event.nativeEvent && event.nativeEvent.shiftKey === true)}
+                                  />
+                                )}
                                 <Button
+                                  aria-label={collapsed ? '展开文件夹' : '收起文件夹'}
+                                  aria-expanded={hasChildren ? !collapsed : undefined}
                                   size="small"
                                   type="text"
                                   disabled={!hasChildren}
@@ -9169,7 +9202,7 @@ export default function LibraryView({
             onChange={(value) => setFolderEditorParentId(value || null)}
             options={[
               { value: '', label: '顶层文件夹' },
-              ...visibleFolders
+              ...treeState.all
                 .filter((item) => !editingFolder || (item.id !== editingFolder.id && !isFolderDescendant(folderItems, item.id, editingFolder.id)))
                 .map((item) => ({
                   value: item.id,

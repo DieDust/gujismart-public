@@ -106,6 +106,90 @@ async function importTree(app, window, source, projectId) {
   }, projectId)
 }
 
+// Run with --folder-tree on the compiled app. This fixture owns the full tree
+// and uses the offscreen app profile, never an existing library snapshot.
+async function verifyTree(window, dataDir) {
+  const project = await window.evaluate(() => window.api.getActiveLibraryProject())
+  window.setDefaultTimeout(12000)
+  await window.evaluate(async () => {
+    for (const key of ['welcome', 'paddle_ocr', 'ai_model', 'vision_ocr', 'finish']) await window.api.completeOnboardingStep(key)
+  })
+  const db = new DatabaseSync(join(dataDir, 'db', 'gujismart.db'))
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE')
+    const insert = db.prepare('INSERT INTO folders(id,library_project_id,name,parent_id,sort_order) VALUES (?,?,?,?,?)')
+    for (let i = 0; i < 3658; i++) {
+      const parent = i < 22 ? null : (i < 381 ? (i - 22) % 22 : 22 + (i - 381) % 359)
+      insert.run('fixture-' + i, project.id, '目录 ' + i, parent === null ? null : 'fixture-' + parent, i)
+    }
+    db.exec('COMMIT')
+  } finally { db.close() }
+  const row = (i) => window.locator(`[data-library-folder="fixture-${i}"]`).first()
+  const enter = async () => {
+    await window.locator('[data-library-project-choice="true"]').first().click()
+    await window.locator('.ant-menu-item').filter({ hasText: '文献库' }).first().click()
+    await row(0).waitFor({ timeout: 15000 })
+  }
+  console.log('Seeded folder tree')
+  await enter()
+  const rows = window.locator('[data-library-folder]')
+  assert.equal(await rows.count(), 22)
+  await row(0).getByLabel('展开文件夹').click()
+  await row(22).waitFor()
+  assert.ok(await rows.count() < 50)
+  await window.waitForFunction((id) => JSON.parse(localStorage.getItem('gujismart.library.folderExpanded.v1.' + id) || '[]').includes('fixture-0'), project.id)
+  console.log('Restoring expanded state')
+  await window.reload()
+  await enter()
+  await row(22).waitFor()
+  assert.equal(await row(381).count(), 0)
+  await row(0).getByLabel('收起文件夹').click()
+  await row(22).waitFor({ state: 'detached' })
+  console.log('Testing range selection')
+  await row(0).click({ modifiers: ['Control'] })
+  await row(2).click({ modifiers: ['Shift'] })
+  assert.equal(await rows.locator('input:checked').count(), 3)
+  await window.getByLabel('所选文件夹操作').click()
+  await window.getByText('删除所选文件夹', { exact: true }).click()
+  const confirm = window.locator('.ant-modal-confirm')
+  assert.match(await confirm.innerText(), /不删除文献或磁盘原件/)
+  await confirm.getByRole('button', { name: /取.*消/ }).click()
+  assert.equal((await window.evaluate(() => window.api.listFolders())).length, 3658)
+  await assert.rejects(stat(join(dataDir, '文献目录')), { code: 'ENOENT' })
+  console.log('3658 folders: 22 roots, expansion restored on reload, range selection and delete cancellation passed.')
+}
+
+async function verifyBatch(window, projectId, docId) {
+  const create = (name, parent_id) => window.evaluate((input) => window.api.createFolder(input), { name, parent_id })
+  const run = (ids, action, parentId = null, project = projectId) => window.evaluate(
+    (input) => window.api.batchFolders(input), { ids, action, parentId, projectId: project })
+  const list = () => window.evaluate(() => window.api.listFolders())
+  const first = await create('批处理甲')
+  const second = await create('批处理乙')
+  const child = await create('保留的子目录', first.id)
+  const target = await create('批处理目标')
+  const conflict = await create(second.name, target.id)
+  await window.evaluate(({ id, doc }) => window.api.addDocumentsToFolder([doc], id), { id: first.id, doc: docId })
+  const ids = [first.id, second.id]
+  await assert.rejects(run(ids, 'move', child.id), /下级文件夹/)
+  await assert.rejects(run(ids, 'move', target.id), /同名文件夹/)
+  await assert.rejects(run(ids, 'delete', null, 'other-project'), /项目已切换/)
+  await assert.rejects(run([...ids, 'missing-folder'], 'delete'), /文件夹已变化/)
+  assert.equal((await list()).filter((f) => ids.includes(f.id) && !f.parent_id).length, 2)
+  await run([conflict.id], 'delete')
+  await run([...ids, child.id], 'move', target.id)
+  const after = await list()
+  assert.equal(after.find((f) => f.id === child.id).parent_id, first.id)
+  assert.equal(after.filter((f) => ids.includes(f.id) && f.parent_id === target.id).length, 2)
+  assert.equal(await run([...ids, first.id], 'delete'), 2)
+  const left = await list()
+  assert.equal(left.find((f) => f.id === child.id).parent_id, null)
+  assert.equal(left.some((f) => ids.includes(f.id)), false)
+  assert.equal(await window.evaluate(async (id) => (await window.api.getDocument(id))?.id, docId), docId)
+  await run([child.id, target.id], 'delete')
+  console.log('Folder batches passed: conflict rollback, project and cycle guards, nested move, non-destructive delete.')
+}
+
 async function diskFolder(app, window, folderId) {
   await window.evaluate((id) => window.api.openLibraryDiskFolder(id), folderId)
   return app.evaluate(() => globalThis.lastOpenedTestFolder)
@@ -161,7 +245,8 @@ async function verifyRecoveryFromFlatImport(app, window, fixtureRoot, projectId)
   const files = await window.evaluate((id) => window.api.getFolderDocuments(id), nested.id)
   assert.deepEqual(files.map(({ id }) => id), [qing.id])
   const disk = await diskFolder(app, window, nested.id)
-  assert.equal(await readFile(join(disk, '同名.txt'), 'utf8'), texts.qing)
+  assert.equal(disk, dirname(qing.storedPath))
+  assert.equal(await readFile(qing.storedPath, 'utf8'), texts.qing)
   assert.equal(await readFile(paths.qing, 'utf8'), texts.qing)
   assert.equal(await readFile(paths.republic, 'utf8'), texts.republic)
   const again = await recoveryPreview(app, window, root)
@@ -219,22 +304,6 @@ async function listenForAi() {
 async function verifyOldLibrary(app, window, old, root, dataDir) {
   assert.ok(old.docs.length > 0 && old.proofs.length > 0)
   assert.ok((await window.evaluate(() => window.api.listFolders())).every((folder) => old.folders.some(({ id }) => id === folder.id)))
-  const oldNested = old.folders.find(({ parent_id }) => parent_id)
-  if (oldNested) {
-    const projectKey = createHash('sha256').update(oldNested.library_project_id).digest('hex').slice(0, 12)
-    const expectedFolder = oldNested.name
-    let projected = false
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const manifest = await readFile(join(dataDir, '.library-file-sync', `${projectKey}.json`), 'utf8').then(JSON.parse).catch(() => null)
-      const match = manifest?.directories.find(({ path }) => path.split('/').length >= 3 && path.split('/').at(-1) === expectedFolder)
-      if (match && await stat(join(dataDir, '文献目录', ...match.path.split('/'))).then((info) => info.isDirectory()).catch(() => false)) {
-        projected = true
-        break
-      }
-      await new Promise((done) => setTimeout(done, 200))
-    }
-    assert.ok(projected, 'Existing nested folders must be copied to the disk view automatically when the new app starts')
-  }
   const docWithProof = old.proofs[0]
   const doc = old.docs.find(({ id }) => id === docWithProof.doc_id)
   const result = await window.evaluate(async ({ docId, pageNum }) => {
@@ -258,8 +327,7 @@ async function verifyOldLibrary(app, window, old, root, dataDir) {
   assert.ok((await readdir(folderPath)).includes(basename(original)))
   await window.evaluate((id) => window.api.updateFolder(id, { name: '旧版文献验收改名' }), folder.id)
   const renamed = await diskFolder(app, window, folder.id)
-  assert.equal(basename(renamed), '旧版文献验收改名')
-  assert.equal(createHash('sha256').update(await readFile(join(renamed, basename(original)))).digest('hex'), originalHash)
+  assert.equal(renamed, folderPath)
   assert.equal(createHash('sha256').update(await readFile(original)).digest('hex'), originalHash)
   const fixtureDir = join(root, '旧文献目录验收', '第一层', '第二层')
   await mkdir(fixtureDir, { recursive: true })
@@ -398,6 +466,10 @@ async function run() {
         return ''
       }
     })
+    if (process.argv.includes('--folder-tree')) {
+      assert.ok(!SNAPSHOT)
+      return await verifyTree(window, dataDir)
+    }
     if (old) await verifyOldLibrary(app, window, old, root, dataDir)
     const project = await window.evaluate(async (isolated) => {
       if (!isolated) return window.api.getActiveLibraryProject()
@@ -423,22 +495,20 @@ async function run() {
     assert.deepEqual(republicFolder.documents, [republicDoc.id])
     assert.ok(byFolder.some(({ folder }) => folder.name === '空目录'))
     const localFolder = await diskFolder(app, window, qingFolder.folder.id)
-    assert.equal(await readFile(join(localFolder, '同名.txt'), 'utf8'), QUERY + '的正文记载地方设学、讲授和藏书。')
-    await writeFile(join(localFolder, '用户笔记.txt'), '保留我的笔记')
-    await writeFile(join(localFolder, '同名.txt'), '保留磁盘上单独编辑的内容')
+    assert.equal(localFolder, dirname(qingDoc.storedPath))
     await window.evaluate((id) => window.api.updateFolder(id, { name: '书院改名' }), qingFolder.folder.id)
-    const localRenamed = await diskFolder(app, window, qingFolder.folder.id)
-    assert.equal(basename(localRenamed), '书院改名')
-    assert.equal(await readFile(join(localFolder, '用户笔记.txt'), 'utf8'), '保留我的笔记')
-    assert.equal(await readFile(join(localFolder, '同名.txt'), 'utf8'), '保留磁盘上单独编辑的内容')
-    assert.ok((await readFile(join(localRenamed, '同名.txt'), 'utf8')).includes(QUERY))
+    assert.equal(await diskFolder(app, window, qingFolder.folder.id), localFolder)
     assert.ok((await readFile(qingDoc.storedPath, 'utf8')).includes(QUERY))
-    const caseFolder = await window.evaluate(() => window.api.createFolder({ name: 'Case Rename' }))
-    const casePath = await diskFolder(app, window, caseFolder.id)
-    await window.evaluate((id) => window.api.updateFolder(id, { name: 'case rename' }), caseFolder.id)
-    const caseRenamed = await diskFolder(app, window, caseFolder.id)
-    assert.equal(basename(caseRenamed), 'case rename')
-    assert.ok((await readdir(dirname(casePath))).includes('case rename'))
+    const empty = byFolder.find(({ folder }) => folder.name === '空目录')
+    await assert.rejects(diskFolder(app, window, empty.folder.id), /没有可定位的原件/)
+    await verifyBatch(window, project.id, qingDoc.id)
+    await new Promise((done) => setTimeout(done, 2900))
+    for (const name of ['文献目录', '.library-file-sync']) {
+      await assert.rejects(stat(join(dataDir, name)), { code: 'ENOENT' })
+    }
+    const sentinel = join(dataDir, '文献目录', '用户保留.txt')
+    await mkdir(dirname(sentinel))
+    await writeFile(sentinel, '保留单独编辑的内容')
     const request = {
       projectId: project.id, scope: { kind: 'documents', docIds: [qingDoc.id, republicDoc.id] },
       fields: ['title', 'fileName', 'folder', 'tags'], folderMode: 'move',
@@ -456,8 +526,10 @@ async function run() {
     })
     const targetFolder = await window.evaluate(async () => (await window.api.listFolders()).find(({ name }) => name === '书院'))
     const movedFolder = await diskFolder(app, window, targetFolder.id)
-    assert.ok((await readFile(join(movedFolder, '书院史料.txt'), 'utf8')).includes(QUERY))
-    await assert.rejects(stat(join(localRenamed, '同名.txt')), { code: 'ENOENT' })
+    assert.equal(movedFolder, localFolder)
+    assert.ok((await readFile(qingDoc.storedPath, 'utf8')).includes(QUERY))
+    assert.deepEqual(await readdir(dirname(sentinel)), ['用户保留.txt'])
+    assert.equal(await readFile(sentinel, 'utf8'), '保留单独编辑的内容')
     assert.equal((await window.evaluate((id) => window.api.getDocument(id), qingDoc.id)).title, '整理后的书院')
 
     const setup = await window.evaluate(() => window.api.setMcpAgentEnabled(true))
@@ -490,7 +562,7 @@ async function run() {
     assert.ok((await tool('get_document', { docId: qingDoc.id })).document.tags.some(({ name }) => name === '外部分类'))
     await mcp.close()
     mcp = null
-    console.log('Recursive import, intact originals, disk rename/move, regex preview, and authorized MCP review: passed.')
+    console.log('Recursive import, intact originals, no mirror on open/rename/move, regex preview, and authorized MCP review: passed.')
     await verifyRecoveryFromFlatImport(app, window, root, project.id)
 
     await window.evaluate((id) => window.api.reindexDocumentSearch(id), qingDoc.id)

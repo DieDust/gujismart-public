@@ -1,5 +1,21 @@
 # 更新日志 / Changelog
 
+## 1.2.40 - 2026-12-28
+
+### 中文
+
+- 修复启动和打开文件夹时额外复制文献、持续占用磁盘的问题。“打开原件所在目录”现在定位到关联目录或一份可用原件的位置。
+- 文件夹树首次只显示顶层，按项目记住展开状态。按 Ctrl 或 Shift 多选，也可从文件夹标题旁的菜单进入多选。批量移动保留层级，删除前再次确认，文献和磁盘原件均保留。
+- 退出旧版并备份完整的 `data` 和外部原件。使用原系统账户安装到原目录。已有 `data/文献目录` 保持原样，升级不会自动释放这部分空间。清理前请核对是否有单独修改的文件或唯一副本。
+- Windows x64 下载 [安装版](https://github.com/DieDust/gujismart-public/releases/download/v1.2.40/GujiSmart-1.2.40-Setup-x64.exe) · [便携版](https://github.com/DieDust/gujismart-public/releases/download/v1.2.40/GujiSmart-1.2.40-Portable-x64.exe)
+
+### English
+
+- Startup and opening folders no longer duplicate documents. Open original folder locates the linked directory or a folder containing an available original.
+- Folder trees start collapsed and remember expanded branches per project. Use Ctrl, Shift or the folder menu to select multiple folders. Moving preserves subtrees. Deletion requires confirmation and keeps documents and originals.
+- Quit the old version and back up `data` and external originals. Install in the same location under the same system account. The existing `data/文献目录` mirror stays untouched. Check for edits or unique files before reclaiming that space.
+- Windows x64 downloads [Setup](https://github.com/DieDust/gujismart-public/releases/download/v1.2.40/GujiSmart-1.2.40-Setup-x64.exe) · [Portable](https://github.com/DieDust/gujismart-public/releases/download/v1.2.40/GujiSmart-1.2.40-Portable-x64.exe)
+
 ## 1.2.39 - 2026-12-09
 
 ### 中文

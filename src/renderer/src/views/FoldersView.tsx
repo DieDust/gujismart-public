@@ -31,6 +31,7 @@ import {
 import type { DocumentExportFormat, DocumentExportOptions, ExportPageNumberMode, FolderContentOptions, FolderContentResult, FolderOverviewDocument, FolderOverviewItem, FolderOverviewResult, ImportDocumentResult, LibraryDocumentSortDirection, LibraryDocumentSortKey, OcrEngine } from '@shared/types'
 import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
 import { sameStringArray, useDragMultiSelect } from '../utils/dragMultiSelect'
+import { useFolderExpansion } from '../components/FolderTreeTools'
 import { buildFolderTree, flattenVisibleFolders, isFolderDescendant, sortFolders, type FolderTreeNode } from '../utils/folders'
 import { buildDocumentFolderMenuItems } from '../utils/documentFolderMenu'
 import { getErrorMessage } from '@shared/errors'
@@ -394,7 +395,6 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   const [overview, setOverview] = useState<FolderOverviewResult | null>(null)
   const [loading, setLoading] = useState(true)
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(initialState?.selectedFolderId ?? null)
-  const [collapsedIds, setCollapsedIds] = useState<string[]>([])
   const [dropTarget, setDropTarget] = useState<{ id: string; position: FolderDropPosition } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [organizerOpen, setOrganizerOpen] = useState(false)
@@ -427,7 +427,8 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
 
   const folders = overview?.folders || []
   const folderTree = useMemo(() => buildFolderTree(folders), [folders])
-  const visibleTree = useMemo(() => flattenVisibleFolders(folderTree, collapsedIds), [collapsedIds, folderTree])
+  const treeState = useFolderExpansion(folderTree, selectedFolderId)
+  const visibleTree = treeState.visible
   const folderById = useMemo(() => new Map(folders.map((folder) => [folder.id, folder])), [folders])
   const selectedIsUnfiled = selectedFolderId === UNFILED_FOLDER_ID
   const selectedFolder = selectedFolderId && !selectedIsUnfiled ? folderById.get(selectedFolderId) || null : null
@@ -437,7 +438,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
     setOpeningDisk(true)
     try {
       const result = await window.api.openLibraryDiskFolder(selectedFolder?.id || null)
-      if (result.missingFiles) message.info(`项目中有 ${result.missingFiles} 个归档位置缺少本地原件`)
+      if (result.missingFiles) message.info(`已跳过 ${result.missingFiles} 个暂不可用的原件`)
     } catch (error) {
       message.error(getErrorMessage(error, '无法打开磁盘文件夹'))
     } finally {
@@ -1627,7 +1628,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   })
 
   const renderFolderTreeRow = (node: FolderTreeNode<FolderOverviewItem>) => {
-    const collapsed = collapsedIds.includes(node.id)
+    const collapsed = !treeState.expanded.has(node.id)
     const hasChildren = node.children.length > 0
     const active = dropTarget?.id === node.id
     const position = active ? dropTarget.position : null
@@ -1679,7 +1680,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             disabled={!hasChildren}
             onClick={(event) => {
               event.stopPropagation()
-              setCollapsedIds((current) => current.includes(node.id) ? current.filter((id) => id !== node.id) : [...current, node.id])
+              treeState.setOpen([node.id], collapsed)
             }}
           />
           <FolderOutlined />
@@ -2022,7 +2023,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
               <Button icon={<FolderOpenOutlined />} onClick={() => onOpenFolder?.(selectedIsUnfiled ? UNFILED_FOLDER_ID : selectedFolder?.id || '')}>在文献库中打开</Button>
             ) : null}
             {!selectedIsUnfiled ? (
-              <Button icon={<HddOutlined />} loading={openingDisk} onClick={() => void openDiskFolder()}>在磁盘打开</Button>
+              <Button icon={<HddOutlined />} loading={openingDisk} onClick={() => void openDiskFolder()}>打开原件所在目录</Button>
             ) : null}
             <Button icon={<PartitionOutlined />} onClick={() => setOrganizerOpen(true)}>文献整理</Button>
             <Button icon={<ImportOutlined />} onClick={() => setFolderRecoveryOpen(true)}>恢复导入目录</Button>

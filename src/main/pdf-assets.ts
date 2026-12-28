@@ -675,7 +675,7 @@ function resolveCanonicalRepositoryPdfPath(filePath: string): string | null {
   return null
 }
 
-async function resolveCanonicalRepositoryPdfPathAsync(filePath: string): Promise<string | null> {
+export async function resolveCanonicalRepositoryPdfPathAsync(filePath: string): Promise<string | null> {
   const candidate = normalize(String(filePath || '').trim())
   if (!candidate || extname(candidate).toLowerCase() !== '.pdf') return null
   try {
