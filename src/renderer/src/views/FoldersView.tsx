@@ -31,7 +31,7 @@ import {
 import type { DocumentExportFormat, DocumentExportOptions, ExportPageNumberMode, FolderContentOptions, FolderContentResult, FolderOverviewDocument, FolderOverviewItem, FolderOverviewResult, ImportDocumentResult, LibraryDocumentSortDirection, LibraryDocumentSortKey, OcrEngine } from '@shared/types'
 import { LIBRARY_RELATIONS_CHANGED_EVENT } from '../utils/libraryEvents'
 import { sameStringArray, useDragMultiSelect } from '../utils/dragMultiSelect'
-import { useFolderExpansion } from '../components/FolderTreeTools'
+import { useFolderBatch, useFolderExpansion } from '../components/FolderTreeTools'
 import { buildFolderTree, flattenVisibleFolders, isFolderDescendant, sortFolders, type FolderTreeNode } from '../utils/folders'
 import { buildDocumentFolderMenuItems } from '../utils/documentFolderMenu'
 import { getErrorMessage } from '@shared/errors'
@@ -583,6 +583,19 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
     }
   }, [])
 
+  const batch = useFolderBatch(treeState, async (change) => {
+    const removedCurrent = change.action === 'delete' && selectedFolderId && change.ids.includes(selectedFolderId)
+    if (removedCurrent) setSelectedFolderId(null)
+    await loadOverview()
+    if (!removedCurrent) await loadFolderContent(selectedFolderId)
+    window.dispatchEvent(new CustomEvent(LIBRARY_RELATIONS_CHANGED_EVENT, { detail: { source: 'folders-batch' } }))
+  })
+
+  const openHere = (id: string | null) => {
+    batch.reset()
+    setSelectedFolderId(id)
+  }
+
   useEffect(() => {
     void loadOverview()
   }, [loadOverview])
@@ -623,7 +636,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
 
   useEffect(() => {
     const handleChanged = (event: Event) => {
-      if (event instanceof CustomEvent && event.detail?.source === 'folders-delete') return
+      if (event instanceof CustomEvent && ['folders-delete', 'folders-batch'].includes(event.detail?.source)) return
       void loadOverview()
       void loadFolderContent(selectedFolderId)
     }
@@ -726,7 +739,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
   ]
 
   const handleFolderContextMenuClick = (folder: FolderOverviewItem, key: string) => {
-    if (key === 'open_here') setSelectedFolderId(folder.id)
+    if (key === 'open_here') openHere(folder.id)
     if (key === 'open_library') onOpenFolder?.(folder.id)
     if (key === 'create_child') openCreateFolder(folder.id)
     if (key === 'rename') openRenameFolder(folder)
@@ -1595,12 +1608,13 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
 
   const handleContentClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
     if (suppressDocumentClickRef.current) return
-    if (selectedDocumentIds.length === 0 || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey) return
     const target = event.target
     if (!(target instanceof HTMLElement)) return
     if (isFoldersMarqueeBlockedTarget(target)) return
-    clearDocumentSelection()
-  }, [clearDocumentSelection, selectedDocumentIds.length])
+    if (batch.tools && !batch.busy) batch.reset()
+    if (selectedDocumentIds.length) clearDocumentSelection()
+  }, [batch.tools, batch.busy, batch.reset, clearDocumentSelection, selectedDocumentIds.length])
 
   const { startDragSelect: handleContentMouseDown } = useDragMultiSelect<HTMLDivElement>({
     rootRef: contentRef,
@@ -1642,8 +1656,8 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
         }}
       >
         <div
-          className="folders-tree-row"
-          draggable
+          className={`folders-tree-row ${selectedFolderId === node.id ? 'is-selected' : ''}`}
+          {...batch.itemProps(node.id, () => setSelectedFolderId(node.id))}
           onDragStart={(event) => handleFolderDragStart(event, node.id)}
           onDragEnd={() => setDropTarget(null)}
           onDragEnter={(event) => {
@@ -1667,13 +1681,14 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             }
           }}
           onDrop={(event) => void handleFolderDrop(event, node)}
-          onClick={() => setSelectedFolderId(node.id)}
-          onDoubleClick={() => onOpenFolder?.(node.id)}
           data-drag-active={active ? 'true' : 'false'}
           data-drag-pos={position || 'none'}
           style={{ paddingLeft: 10 + node.depth * 18 }}
         >
+          {batch.checkbox(node)}
           <Button
+            aria-label={collapsed ? '展开文件夹' : '收起文件夹'}
+            aria-expanded={hasChildren ? !collapsed : undefined}
             size="small"
             type="text"
             icon={<RightOutlined style={{ transform: hasChildren && !collapsed ? 'rotate(90deg)' : 'rotate(0deg)', transition: 'transform 0.18s ease' }} />}
@@ -1705,7 +1720,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
       >
         <article
           className="folder-card"
-          draggable
+          {...batch.itemProps(folder.id, () => setSelectedFolderId(folder.id), childFolders)}
           onDragStart={(event) => handleFolderDragStart(event, folder.id)}
           onDragEnd={() => setDropTarget(null)}
           onDragEnter={(event) => {
@@ -1729,8 +1744,6 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             }
           }}
           onDrop={(event) => void handleFolderDrop(event, folder)}
-          onClick={() => setSelectedFolderId(folder.id)}
-          onDoubleClick={() => onOpenFolder?.(folder.id)}
           data-drag-active={active ? 'true' : 'false'}
           data-drag-pos={position || 'none'}
         >
@@ -1744,6 +1757,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
                 {folder.cumulative_document_count} 篇文献 · {folder.child_folder_count} 个子文件夹
               </Text>
             </div>
+            {batch.checkbox(folder, childFolders)}
           </div>
           <div className="folder-card-meta">
             <Tag color="blue">直接 {folder.direct_document_count}</Tag>
@@ -1771,7 +1785,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
     return (
       <article
         className={`folder-card folder-card-unfiled ${selectedIsUnfiled ? 'is-selected' : ''}`}
-        onClick={() => setSelectedFolderId(UNFILED_FOLDER_ID)}
+        onClick={() => openHere(UNFILED_FOLDER_ID)}
         onDoubleClick={() => onOpenFolder?.(UNFILED_FOLDER_ID)}
         onDragOver={(event) => {
           if (!isExternalFileDrag(event)) return
@@ -1913,6 +1927,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             <Text type="secondary">{overview?.total_folder_count || 0} 个文件夹</Text>
           </div>
           <Space size={6}>
+            {batch.actions}
             <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadOverview()} />
             <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => openCreateFolder(selectedFolder?.id || null)} />
           </Space>
@@ -1952,13 +1967,13 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             void handleMoveFolder(folderId, null)
           }}
         >
-          拖到这里：文件夹移到顶层，文件导入文库
+          {dropTarget?.id === ROOT_FOLDER_ID ? '松开以移到顶层或导入文件' : batch.tools || '拖入文件可导入，拖入文件夹可移到顶层'}
         </div>
         <Spin spinning={loading}>
           <div className="folders-tree-list">
             <div
               className={`folders-tree-row ${selectedFolderId === null ? 'is-selected' : ''}`}
-              onClick={() => setSelectedFolderId(null)}
+              onClick={() => openHere(null)}
             >
               <Button size="small" type="text" icon={<RightOutlined style={{ opacity: 0 }} />} disabled />
               <FolderOutlined />
@@ -1968,7 +1983,7 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
             {(overview?.unfiled_document_count || 0) > 0 ? (
               <div
                 className={`folders-tree-row ${selectedIsUnfiled ? 'is-selected' : ''}`}
-                onClick={() => setSelectedFolderId(UNFILED_FOLDER_ID)}
+                onClick={() => openHere(UNFILED_FOLDER_ID)}
                 onDoubleClick={() => onOpenFolder?.(UNFILED_FOLDER_ID)}
               >
                 <Button size="small" type="text" icon={<RightOutlined style={{ opacity: 0 }} />} disabled />
@@ -1996,16 +2011,16 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
         <div className="folders-content-header">
           <div>
             <div className="folders-breadcrumb">
-              <button onClick={() => setSelectedFolderId(null)}>文件夹</button>
+              <button onClick={() => openHere(null)}>文件夹</button>
               {selectedIsUnfiled ? (
                 <span>
                   <RightOutlined />
-                  <button onClick={() => setSelectedFolderId(UNFILED_FOLDER_ID)}>{UNFILED_FOLDER_NAME}</button>
+                  <button onClick={() => openHere(UNFILED_FOLDER_ID)}>{UNFILED_FOLDER_NAME}</button>
                 </span>
               ) : folderPath.map((folder) => (
                 <span key={folder.id}>
                   <RightOutlined />
-                  <button onClick={() => setSelectedFolderId(folder.id)}>{folder.name}</button>
+                  <button onClick={() => openHere(folder.id)}>{folder.name}</button>
                 </span>
               ))}
             </div>
@@ -2035,6 +2050,10 @@ export default function FoldersView({ onOpenFolder, onOpenDocument, initialState
           <section className="folder-explorer-section">
             <div className="folder-explorer-section-header">
               <Title level={5}>{selectedIsUnfiled ? '未分类文献' : '子文件夹'}</Title>
+              {childFolders.length > 0 && <Space size={8}>
+                <Text type="secondary">单击多选，双击打开</Text>
+                <Button type="text" size="small" disabled={batch.busy} onClick={() => batch.selectAll(childFolders)}>全选本层</Button>
+              </Space>}
               <Text type="secondary">{selectedIsUnfiled ? `${folderContent?.total_document_count || 0} 篇` : `${hasFolderCards ? childFolders.length + (!selectedFolderId && Number(overview?.unfiled_document_count || 0) > 0 ? 1 : 0) : 0} 个`}</Text>
             </div>
             {!selectedIsUnfiled && hasFolderCards ? (

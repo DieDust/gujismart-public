@@ -1,5 +1,21 @@
 # 更新日志 / Changelog
 
+## 1.2.41 - 2026-12-29
+
+### 中文
+
+- 修复「文件夹」页单击直接进入目录、无法批量选择的问题。文献库侧栏、文件夹树和卡片现在都能单击多选，再点一次取消。双击打开，右键重命名。
+- 选中后在左侧点「移动」或「删除」。支持 Shift 连选和「全选本层」。删除需要确认，保留文献和磁盘原件。
+- 保留 1.2.40 停止自动复制文献的修复。升级前请退出程序并备份 `data` 和外部原件。已有 `data/文献目录` 不会自动删除，清理前请核对独有文件和修改。
+- Windows x64 下载 [安装版](https://github.com/DieDust/gujismart-public/releases/download/v1.2.41/GujiSmart-1.2.41-Setup-x64.exe) · [便携版](https://github.com/DieDust/gujismart-public/releases/download/v1.2.41/GujiSmart-1.2.41-Portable-x64.exe)
+
+### English
+
+- Fixed folder clicks navigating away before a selection could be made. Click a folder in the Library sidebar, folder tree or card grid to add or remove it from the selection. Double-click to open and right-click to rename.
+- Move or delete selected folders from the sidebar. Shift selects a range and Select this level selects the current cards. Deletion requires confirmation and preserves documents and original files.
+- Automatic mirroring remains disabled. Quit and back up `data` and external originals before upgrading. The old `data/文献目录` stays untouched. Check for unique files and edits before cleaning it up.
+- Windows x64 downloads [Setup](https://github.com/DieDust/gujismart-public/releases/download/v1.2.41/GujiSmart-1.2.41-Setup-x64.exe) · [Portable](https://github.com/DieDust/gujismart-public/releases/download/v1.2.41/GujiSmart-1.2.41-Portable-x64.exe)
+
 ## 1.2.40 - 2026-12-28
 
 ### 中文

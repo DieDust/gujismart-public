@@ -9,6 +9,7 @@ if (!fs.existsSync(path.join(root, 'out', 'main', 'index.js'))) {
 }
 
 const checks = [
+  ['library-organization-regression.js', '--folder-tree'],
   ['editor-workflow-ui-regression.js'],
   ['facsimile-editing-ui-regression.js'],
   ['knowledge-question-ui-regression.js'],

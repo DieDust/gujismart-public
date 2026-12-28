@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Dropdown, Modal, Select, message } from 'antd'
-import { MoreOutlined } from '@ant-design/icons'
+import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes } from 'react'
+import { Button, Checkbox, Dropdown, Modal, Select, message } from 'antd'
+import { CloseOutlined, MoreOutlined } from '@ant-design/icons'
 import type { Folder, FolderBatchPayload } from '@shared/types'
 import { flattenVisibleFolders, type FolderTreeNode } from '../utils/folders'
 
@@ -54,9 +54,10 @@ export function useFolderExpansion<T extends Folder>(tree: FolderTreeNode<T>[], 
 }
 
 type Tree = ReturnType<typeof useFolderExpansion<Folder>>
+type FolderOrder = readonly Pick<Folder, 'id'>[]
+
 export function useFolderBatch(tree: Tree, refresh: (change: FolderBatchPayload) => Promise<void>) {
   const { project, visible, all, branches, setOpen } = tree
-  const [mode, setMode] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [moving, setMoving] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -64,26 +65,70 @@ export function useFolderBatch(tree: Tree, refresh: (change: FolderBatchPayload)
   const anchor = useRef<string | null>(null)
   const reset = useCallback(() => {
     setSelected(new Set())
-    setMode(false)
     setMoving(false)
     anchor.current = null
   }, [])
   useEffect(reset, [project, reset])
-  const ids = all.filter((f) => selected.has(f.id)).map((f) => f.id)
-  function toggle(id: string, range = false) {
+  const ids = useMemo(() => all.filter((f) => selected.has(f.id)).map((f) => f.id), [all, selected])
+  function toggle(id: string, range: boolean, order: FolderOrder) {
     if (busy) return
-    const start = range ? visible.findIndex((f) => f.id === anchor.current) : -1
-    const end = visible.findIndex((f) => f.id === id)
-    setMode(true)
+    const start = range ? order.findIndex((f) => f.id === anchor.current) : -1
+    const end = start < 0 ? -1 : order.findIndex((f) => f.id === id)
     setSelected((prev) => {
       const next = new Set(prev)
       if (start >= 0 && end >= 0) {
-        for (let i = Math.min(start, end); i <= Math.max(start, end); i++) next.add(visible[i].id)
+        for (let i = Math.min(start, end); i <= Math.max(start, end); i++) next.add(order[i].id)
       } else if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
     })
     if (start < 0) anchor.current = id
+  }
+  function selectAll(order: FolderOrder) {
+    if (busy) return
+    anchor.current = null
+    setSelected(new Set(order.map((f) => f.id)))
+  }
+  // Cards contain siblings only. A Shift range must never include children
+  // that happen to be expanded in the adjacent tree.
+  function itemProps(id: string, open: () => void, order: FolderOrder = visible): HTMLAttributes<HTMLElement> {
+    function enter() {
+      reset()
+      open()
+    }
+    return {
+      role: 'button',
+      tabIndex: 0,
+      'aria-pressed': selected.has(id),
+      title: '单击多选，双击打开',
+      draggable: !busy && ids.length < 2,
+      onClick(event) {
+        if (event.detail > 1 || (event.target as Element).closest('button, .ant-checkbox-wrapper')) return
+        toggle(id, event.shiftKey, order)
+      },
+      onDoubleClick(event) {
+        if (busy || event.ctrlKey || event.metaKey || event.shiftKey || (event.target as Element).closest('button, .ant-checkbox-wrapper')) return
+        enter()
+      },
+      onKeyDown(event) {
+        if (busy || event.repeat) return
+        if (event.key === 'Escape') reset()
+        if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.key === 'Enter') enter()
+        else toggle(id, event.shiftKey, order)
+      },
+    }
+  }
+  function checkbox(folder: Pick<Folder, 'id' | 'name'>, order: FolderOrder = visible) {
+    return <Checkbox
+      aria-label={`选择文件夹 ${folder.name}`}
+      checked={selected.has(folder.id)}
+      disabled={busy}
+      onClick={(event) => event.stopPropagation()}
+      onChange={(event) => toggle(folder.id, 'shiftKey' in event.nativeEvent && event.nativeEvent.shiftKey === true, order)}
+    />
   }
   async function apply(change: FolderBatchPayload) {
     setBusy(true)
@@ -113,46 +158,30 @@ export function useFolderBatch(tree: Tree, refresh: (change: FolderBatchPayload)
   }, [all, selected, moving])
   const actions = <Dropdown trigger={['click']} disabled={busy} menu={{
     items: [
-      { key: 'select', label: mode ? '退出多选' : '多选文件夹' },
+      { key: 'select', label: '全选可见文件夹', disabled: !visible.length },
+      { key: 'open', label: '展开所选', disabled: !ids.length },
+      { key: 'close', label: '收起所选', disabled: !ids.length },
       { key: 'expand', label: '全部展开', disabled: !branches.length },
       { key: 'collapse', label: '全部收起', disabled: !branches.length },
     ],
     onClick: ({ key }) => {
-      if (key === 'select') { if (mode) reset(); else setMode(true) }
+      if (key === 'select') selectAll(visible)
+      else if (key === 'open' || key === 'close') setOpen(ids, key === 'open')
       else setOpen(branches, key === 'expand')
     },
   }}>
     <Button size="small" type="text" aria-label="文件夹操作" icon={<MoreOutlined />} />
   </Dropdown>
-  const tools = mode ? <div className="folder-batch-tools">
-    <div><span>已选 {ids.length} 项</span>
-      <Button size="small" type="text" disabled={busy} onClick={reset}>完成</Button>
-    </div>
-    <div>
-      <Button size="small" type="text" disabled={busy} onClick={() => {
-        const picked = visible.every((f) => selected.has(f.id))
-        setSelected(picked ? new Set() : new Set(visible.map((f) => f.id)))
-        anchor.current = null
-      }}>{visible.every((f) => selected.has(f.id)) ? '清空' : '全选可见'}</Button>
-      <Button size="small" disabled={!ids.length || busy} onClick={() => { setTarget(''); setMoving(true) }}>移动</Button>
-      <Dropdown trigger={['click']} disabled={!ids.length || busy} menu={{
-        items: [
-          { key: 'open', label: '展开所选' }, { key: 'close', label: '收起所选' },
-          { key: 'delete', danger: true, label: '删除所选文件夹' },
-        ],
-        onClick: ({ key }) => {
-          if (key !== 'delete') { setOpen(ids, key === 'open'); return }
-          Modal.confirm({
-            title: `删除 ${ids.length} 个文件夹？`,
-            content: '仅删除所选文件夹和归类关系，不删除文献或磁盘原件。未选中的直接子文件夹将移到顶层。',
-            okText: '删除文件夹', okType: 'danger', cancelText: '取消',
-            onOk: () => apply({ action: 'delete', projectId: project, ids }),
-          })
-        },
-      }}>
-        <Button size="small" aria-label="所选文件夹操作" icon={<MoreOutlined />} />
-      </Dropdown>
-    </div>
+  const tools = ids.length ? <div className="folder-batch-tools">
+    <span aria-live="polite">已选 {ids.length}</span>
+    <Button size="small" disabled={busy} aria-label="移动所选文件夹" onClick={() => { setTarget(''); setMoving(true) }}>移动</Button>
+    <Button size="small" danger disabled={busy} aria-label="删除所选文件夹" onClick={() => Modal.confirm({
+      title: `删除 ${ids.length} 个文件夹？`,
+      content: '仅删除所选文件夹和归类关系，不删除文献或磁盘原件。未选中的直接子文件夹将移到顶层。',
+      okText: '删除文件夹', okType: 'danger', cancelText: '取消',
+      onOk: () => apply({ action: 'delete', projectId: project, ids }),
+    })}>删除</Button>
+    <Button size="small" type="text" aria-label="清空文件夹选择" title="清空选择" icon={<CloseOutlined />} disabled={busy} onClick={reset} />
     <Modal title={`移动 ${ids.length} 个文件夹`} open={moving} okText="移动" cancelText="取消"
       confirmLoading={busy} onCancel={() => setMoving(false)}
       onOk={() => apply({ action: 'move', projectId: project, ids, parentId: target || null })}>
@@ -161,5 +190,5 @@ export function useFolderBatch(tree: Tree, refresh: (change: FolderBatchPayload)
         value={target} onChange={setTarget} aria-label="移动到文件夹" />
     </Modal>
   </div> : null
-  return { actions, tools, selected, mode, toggle, busy }
+  return { actions, tools, itemProps, checkbox, selectAll, reset, busy }
 }

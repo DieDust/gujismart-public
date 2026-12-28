@@ -5166,7 +5166,10 @@ export default function LibraryView({
   ]
 
   const handleLibraryFolderMenuClick = (folder: FolderItem, key: string) => {
-    if (key === 'open') void toggleLibraryFilter({ type: 'folder', value: folder.id })
+    if (key === 'open') {
+      batch.reset()
+      if (getFilterScopeFolderId(filter) !== folder.id) void toggleLibraryFilter({ type: 'folder', value: folder.id })
+    }
     if (key === 'disk') void window.api.openLibraryDiskFolder(folder.id)
       .catch((error: unknown) => message.error(getErrorMessage(error, '无法打开原件所在目录')))
     if (key === 'create_child') openCreateChildFolder(folder.id)
@@ -8426,20 +8429,22 @@ export default function LibraryView({
                 </div>
                 {!collapsedSections.folder && folders.length > 0 && batch.actions}
                 <Tooltip title="新建文件夹">
-                  <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => void handleCreateFolder()} />
+                  <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => {
+                    if (!batch.tools && newFolderName.trim()) void handleCreateFolder()
+                    else openCreateChildFolder(filter.type === 'folder' && filter.value !== UNFILED_FOLDER_ID ? filter.value || null : null)
+                  }} />
                 </Tooltip>
               </div>
               {!collapsedSections.folder ? (
                 <>
-                  {batch.tools}
-                  <Input
+                  {batch.tools || <Input
                     size="small"
                     placeholder="新建文件夹"
                     value={newFolderName}
                     onChange={(event) => setNewFolderName(event.target.value)}
                     onPressEnter={() => void handleCreateFolder()}
                     style={{ marginBottom: 8 }}
-                  />
+                  />}
                   <Dropdown
                     trigger={['contextMenu']}
                     menu={{
@@ -8533,7 +8538,7 @@ export default function LibraryView({
                             background: folderDropTarget?.id === '__root__' ? 'rgba(196,149,106,0.16)' : 'rgba(255,255,255,0.02)',
                           }}
                         >
-                          拖到这里移为顶层文件夹
+                          {folderDropTarget ? '拖到这里移为顶层文件夹' : '单击多选，双击打开'}
                         </div>
                         {visibleFolders.map((item) => {
                           const active = getFilterScopeFolderId(filter) === item.id
@@ -8551,18 +8556,10 @@ export default function LibraryView({
                               }}
                             >
                               <div
-                                role="button"
-                                tabIndex={0}
-                                draggable={!batch.mode}
+                                {...batch.itemProps(item.id, () => handleLibraryFolderMenuClick(item, 'open'))}
                                 data-library-folder={item.id}
                                 onDragStart={(event) => handleFolderDragStart(event, item.id)}
                                 onDragEnd={() => setFolderDropTarget(null)}
-                                onClick={(event) => {
-                                  if (batch.mode || event.ctrlKey || event.metaKey || event.shiftKey) {
-                                    batch.toggle(item.id, event.shiftKey)
-                                  } else void toggleLibraryFilter({ type: 'folder', value: item.id })
-                                }}
-                                onDoubleClick={() => { if (!batch.mode) openRenameFolder(item) }}
                                 onDragEnter={(event) => {
                                   if (!isFolderDropDrag(event)) return
                                   event.preventDefault()
@@ -8584,13 +8581,6 @@ export default function LibraryView({
                                   }
                                 }}
                                 onDrop={(event) => void handleFolderDrop(event, item.id)}
-                                onKeyDown={(event) => {
-                                  if (event.target !== event.currentTarget) return
-                                  if (batch.mode && (event.key === ' ' || event.key === 'Enter')) {
-                                    event.preventDefault()
-                                    batch.toggle(item.id, event.shiftKey)
-                                  } else if (event.key === 'Enter') void toggleLibraryFilter({ type: 'folder', value: item.id })
-                                }}
                                 style={{
                                   display: 'flex',
                                   alignItems: 'center',
@@ -8613,15 +8603,7 @@ export default function LibraryView({
                                   outline: 'none'
                                 }}
                               >
-                                {batch.mode && (
-                                  <Checkbox
-                                    aria-label={`选择文件夹 ${item.name}`}
-                                    checked={batch.selected.has(item.id)}
-                                    disabled={batch.busy}
-                                    onClick={(event) => event.stopPropagation()}
-                                    onChange={(event) => batch.toggle(item.id, 'shiftKey' in event.nativeEvent && event.nativeEvent.shiftKey === true)}
-                                  />
-                                )}
+                                {batch.checkbox(item)}
                                 <Button
                                   aria-label={collapsed ? '展开文件夹' : '收起文件夹'}
                                   aria-expanded={hasChildren ? !collapsed : undefined}
